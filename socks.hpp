@@ -10,7 +10,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <optional>
@@ -26,6 +28,42 @@ struct SocksAccount {
     std::string email;
     std::string user;
     std::string pass;
+};
+
+/// A UDP relay association: the control TCP connection and a bound UDP relay
+/// socket. Each client datagram is unwrapped and queued on a per-target flow;
+/// replies are re-wrapped to the association endpoint (RFC 1928 §7).
+class UdpAssociate {
+public:
+    UdpAssociate(int control_fd, std::string email, Outbound& outbound, Stats& stats,
+                 std::string node_tag);
+    ~UdpAssociate();
+
+    // Starts the relay threads. Returns false when the relay socket cannot bind.
+    bool start(uint32_t client_ip);
+
+    // The relay port reported to the client in the SOCKS reply.
+    uint16_t relay_port() const;
+
+private:
+    void receive_loop();
+    void handle_client_packet(const uint8_t* data, size_t length, const sockaddr_in& from);
+
+    int control_fd_;
+    int relay_fd_{-1};
+    std::string email_;
+    std::string node_tag_;
+    Outbound& outbound_;
+    Stats& stats_;
+    std::thread reply_thread_;
+    std::atomic<bool> stopping_{false};
+    // The association endpoint: first valid source that sent a packet.
+    std::mutex endpoint_mutex_;
+    sockaddr_in client_{};
+    bool has_client_{false};
+    // Live per-target flows keyed by "host:port".
+    std::mutex targets_mutex_;
+    std::map<std::string, std::shared_ptr<class UdpTargetStream>> targets_;
 };
 
 class SocksInbound {

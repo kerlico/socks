@@ -287,12 +287,28 @@ void SocksInbound::handle_connect(int fd, const Destination& destination,
 
 void SocksInbound::handle_associate(int fd, const Destination& source,
                                     const std::string& email) {
-    // Baseline: bind a UDP relay socket and reply; per-target datagram
-    // relaying arrives with the UDP session table (docs/project.md §4.3).
+    // RFC 1928 UDP ASSOCIATE: reply with the relay endpoint, then keep the
+    // control connection open while the association lives.
+    sockaddr_in peer{};
+    socklen_t peer_length = sizeof(peer);
+    ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_length);
     (void)source;
-    (void)email;
-    write_reply(fd, 0, "127.0.0.1", 0);
-    ::close(fd);
+
+    UdpAssociate association(fd, email, outbound_, stats_, tag_);
+    if (!association.start(peer.sin_addr.s_addr)) {
+        write_reply(fd, 1, "0.0.0.0", 0);
+        ::close(fd);
+        return;
+    }
+
+    // The reply carries the relay address; the client sends UDP there.
+    write_reply(fd, 0, "127.0.0.1", association.relay_port());
+
+    // Hold the control connection until the client closes it, then the
+    // association destructor stops the relay.
+    uint8_t byte;
+    while (::recv(fd, &byte, 1, 0) > 0) {
+    }
 }
 
 }  // namespace kerlico
