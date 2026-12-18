@@ -74,7 +74,7 @@ public:
 
     bool listen(const std::string& address, uint16_t port);
     void add_user(const SocksAccount& account);
-    void remove_user(const std::string& email);
+    bool remove_user(const std::string& email);
 
 private:
     void serve();

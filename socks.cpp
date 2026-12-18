@@ -171,11 +171,18 @@ void SocksInbound::add_user(const SocksAccount& account) {
     by_name_[account.user] = account;
 }
 
-void SocksInbound::remove_user(const std::string& email) {
+bool SocksInbound::remove_user(const std::string& email) {
     std::lock_guard<std::mutex> lock(users_mutex_);
+    bool removed = false;
     for (auto it = by_name_.begin(); it != by_name_.end();) {
-        it = it->second.email == email ? by_name_.erase(it) : std::next(it);
+        if (it->second.email == email) {
+            it = by_name_.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
     }
+    return removed;
 }
 
 void SocksInbound::serve() {
