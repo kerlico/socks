@@ -1,78 +1,54 @@
 #include "socks.hpp"
+#include "socks_wire.hpp"
 
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/time.h>
 
 namespace kerlico {
 
 namespace {
 
-bool read_exact(int fd, uint8_t* buffer, size_t length) {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::recv(fd, buffer + done, length - done, 0);
-        if (n <= 0) return false;
-        done += static_cast<size_t>(n);
-    }
-    return true;
-}
+using socks_wire::append_address;
+using socks_wire::parse_udp_header;
+using socks_wire::read_address;
+using socks_wire::read_exact;
+using socks_wire::send_flags;
+using socks_wire::set_socket_nosigpipe;
+using socks_wire::strip_brackets;
+using socks_wire::wrap_udp_header;
+using socks_wire::write_all;
 
-bool write_all(int fd, const uint8_t* data, size_t length) {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::send(fd, data + done, length - done, 0);
-        if (n <= 0) return false;
-        done += static_cast<size_t>(n);
+std::pair<std::string, uint16_t> local_socket_endpoint(int fd) {
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0) {
+        if (ss.ss_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+            char text[INET_ADDRSTRLEN];
+            if (::inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)) != nullptr) {
+                return {text, ntohs(sin->sin_port)};
+            }
+        } else if (ss.ss_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+            char text[INET6_ADDRSTRLEN];
+            if (::inet_ntop(AF_INET6, &sin6->sin6_addr, text, sizeof(text)) != nullptr) {
+                return {text, ntohs(sin6->sin6_port)};
+            }
+        }
     }
-    return true;
-}
-
-// Reads a SOCKS5 address body: host + port. `atyp` was already consumed by
-// the caller's request header (VER CMD RSV ATYP).
-std::optional<std::pair<std::string, uint16_t>> read_address(int fd, uint8_t atyp) {
-    std::string host;
-    if (atyp == 1) {
-        uint8_t ip[4];
-        if (!read_exact(fd, ip, 4)) return std::nullopt;
-        char text[INET_ADDRSTRLEN];
-        ::inet_ntop(AF_INET, ip, text, sizeof(text));
-        host = text;
-    } else if (atyp == 4) {
-        uint8_t ip[16];
-        if (!read_exact(fd, ip, 16)) return std::nullopt;
-        char text[INET6_ADDRSTRLEN];
-        ::inet_ntop(AF_INET6, ip, text, sizeof(text));
-        host = text;
-    } else if (atyp == 3) {
-        uint8_t length = 0;
-        if (!read_exact(fd, &length, 1)) return std::nullopt;
-        host.resize(length);
-        if (!read_exact(fd, reinterpret_cast<uint8_t*>(host.data()), length)) return std::nullopt;
-    } else {
-        return std::nullopt;
-    }
-    uint8_t port_bytes[2];
-    if (!read_exact(fd, port_bytes, 2)) return std::nullopt;
-    uint16_t port = (uint16_t(port_bytes[0]) << 8) | port_bytes[1];
-    return std::make_pair(std::move(host), port);
+    return {"127.0.0.1", 0};
 }
 
 void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port) {
     std::vector<uint8_t> reply{5, status, 0};
-    if (host.find(':') != std::string::npos) {
-        reply.push_back(4);
-        in6_addr addr{};
-        ::inet_pton(AF_INET6, host.c_str(), &addr);
-        reply.insert(reply.end(), reinterpret_cast<uint8_t*>(&addr),
-                     reinterpret_cast<uint8_t*>(&addr) + 16);
-    } else {
-        reply.push_back(1);
-        in_addr addr{};
-        ::inet_pton(AF_INET, host.c_str(), &addr);
-        reply.insert(reply.end(), reinterpret_cast<uint8_t*>(&addr),
-                     reinterpret_cast<uint8_t*>(&addr) + 4);
+    if (!append_address(host, port, reply)) {
+        uint8_t fallback[] = {5, status, 0, 1, 0, 0, 0, 0, 0, 0};
+        write_all(fd, fallback, sizeof(fallback));
+        return;
     }
-    reply.push_back(uint8_t(port >> 8));
-    reply.push_back(uint8_t(port));
     write_all(fd, reply.data(), reply.size());
 }
 
@@ -80,7 +56,7 @@ void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port)
 /// reply is sent by report_connect once the dial result is known.
 class SocksTcpStream : public InboundStream {
 public:
-    SocksTcpStream(int fd) : fd_(fd), peer_port_(0) {}
+    explicit SocksTcpStream(int fd) : fd_(fd), peer_port_(0) {}
 
     ~SocksTcpStream() override {
         if (fd_ >= 0) ::close(fd_);
@@ -89,36 +65,33 @@ public:
     void report_connect(bool ok) override {
         if (replied_.exchange(true)) return;
         if (ok) {
-            std::vector<uint8_t> reply{5, 0, 0, 1};
-            in_addr addr{};
-            ::inet_pton(AF_INET, local_host_.c_str(), &addr);
-            reply.insert(reply.end(), reinterpret_cast<uint8_t*>(&addr),
-                         reinterpret_cast<uint8_t*>(&addr) + 4);
-            reply.push_back(uint8_t(peer_port_ >> 8));
-            reply.push_back(uint8_t(peer_port_));
-            write_all(fd_, reply.data(), reply.size());
+            write_reply(fd_, 0, local_host_, peer_port_);
         } else {
-            uint8_t failure[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
-            write_all(fd_, failure, sizeof(failure));
+            const std::string zero_host =
+                (local_host_.find(':') != std::string::npos) ? "::" : "0.0.0.0";
+            write_reply(fd_, 3, zero_host, 0);
         }
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
-        ssize_t n = ::recv(fd_, buffer, capacity, 0);
-        return n <= 0 ? 0 : static_cast<size_t>(n);
+        for (;;) {
+            ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (n < 0 && errno == EINTR) continue;
+            return n <= 0 ? 0 : static_cast<size_t>(n);
+        }
     }
 
     size_t write(const uint8_t* data, size_t length) override {
         size_t done = 0;
         while (done < length) {
-            ssize_t n = ::send(fd_, data + done, length - done, 0);
+            ssize_t n = ::send(fd_, data + done, length - done, send_flags());
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return done;
             done += static_cast<size_t>(n);
         }
         return length;
     }
 
-    // The SOCKS reply reports the socket's own address.
     void note_bound(const std::string& host, uint16_t port) {
         local_host_ = host;
         peer_port_ = port;
@@ -129,6 +102,291 @@ private:
     std::string local_host_{"0.0.0.0"};
     uint16_t peer_port_;
     std::atomic<bool> replied_{false};
+};
+
+// -------------------- SOCKS5 Landing Client Helpers -------------------------
+
+constexpr int kLandingTimeoutMs = 10'000;
+
+void set_socket_timeouts(int fd, int timeout_ms) {
+    struct timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+bool parse_ip_sockaddr(const std::string& raw_ip, uint16_t port, sockaddr_storage& ss,
+                       socklen_t& ss_len, int& family) {
+    std::string ip = strip_brackets(raw_ip);
+    std::memset(&ss, 0, sizeof(ss));
+    in_addr v4{};
+    if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr = v4;
+        ss_len = sizeof(sockaddr_in);
+        family = AF_INET;
+        return true;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sin6->sin6_addr = v6;
+        ss_len = sizeof(sockaddr_in6);
+        family = AF_INET6;
+        return true;
+    }
+    return false;
+}
+
+bool is_unspecified_ip(const std::string& raw_host) {
+    std::string host = strip_brackets(raw_host);
+    if (host.empty()) return true;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        return v4.s_addr == htonl(INADDR_ANY);
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        return IN6_IS_ADDR_UNSPECIFIED(&v6);
+    }
+    return false;
+}
+
+std::vector<std::string> resolve_endpoint_ips(const std::string& raw_address,
+                                              const std::shared_ptr<DnsResolver>& dns) {
+    std::string host = strip_brackets(raw_address);
+    if (host.empty()) return {};
+    in_addr v4{};
+    in6_addr v6{};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
+        ::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        return {host};
+    }
+    if (dns) return dns->lookup(host);
+    DnsResolver fallback;
+    return fallback.lookup(host);
+}
+
+int connect_tcp_timeout(const std::string& ip, uint16_t port, int timeout_ms, int& out_family) {
+    sockaddr_storage ss{};
+    socklen_t ss_len = 0;
+    int family = 0;
+    if (!parse_ip_sockaddr(ip, port, ss, ss_len, family)) return -1;
+
+    int fd = ::socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    set_socket_nosigpipe(fd, /*tcp=*/true);
+
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ::close(fd);
+        return -1;
+    }
+
+    int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len);
+    if (rc < 0) {
+        if (errno != EINPROGRESS) {
+            ::close(fd);
+            return -1;
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1, timeout_ms);
+        } while (prc < 0 && errno == EINTR);
+        if (prc <= 0) {
+            ::close(fd);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t err_len = sizeof(so_err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 || so_err != 0) {
+            ::close(fd);
+            return -1;
+        }
+    }
+
+    if (::fcntl(fd, F_SETFL, flags) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    set_socket_timeouts(fd, timeout_ms);
+    out_family = family;
+    return fd;
+}
+
+bool socks_client_authenticate(int fd, const std::string& user, const std::string& pass) {
+    if (user.size() > 255 || pass.size() > 255) return false;
+    if (user.empty()) {
+        const uint8_t hello[] = {0x05, 0x01, 0x00};
+        if (!write_all(fd, hello, sizeof(hello))) return false;
+        uint8_t method_reply[2];
+        if (!read_exact(fd, method_reply, 2)) return false;
+        return method_reply[0] == 0x05 && method_reply[1] == 0x00;
+    }
+
+    const uint8_t hello[] = {0x05, 0x02, 0x00, 0x02};
+    if (!write_all(fd, hello, sizeof(hello))) return false;
+    uint8_t method_reply[2];
+    if (!read_exact(fd, method_reply, 2) || method_reply[0] != 0x05) return false;
+    if (method_reply[1] == 0x00) return true;
+    if (method_reply[1] != 0x02) return false;
+
+    std::vector<uint8_t> auth;
+    auth.reserve(3 + user.size() + pass.size());
+    auth.push_back(0x01);
+    auth.push_back(static_cast<uint8_t>(user.size()));
+    auth.insert(auth.end(), user.begin(), user.end());
+    auth.push_back(static_cast<uint8_t>(pass.size()));
+    auth.insert(auth.end(), pass.begin(), pass.end());
+    if (!write_all(fd, auth.data(), auth.size())) return false;
+
+    uint8_t auth_reply[2];
+    if (!read_exact(fd, auth_reply, 2)) return false;
+    return auth_reply[0] == 0x01 && auth_reply[1] == 0x00;
+}
+
+class SocksTcpLandingStream : public InboundStream {
+public:
+    explicit SocksTcpLandingStream(int fd) : fd_(fd) {}
+
+    ~SocksTcpLandingStream() override {
+        if (fd_ >= 0) {
+            ::shutdown(fd_, SHUT_RDWR);
+            ::close(fd_);
+        }
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        for (;;) {
+            ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            return static_cast<size_t>(n);
+        }
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (length == 0) return 0;
+        size_t done = 0;
+        while (done < length) {
+            ssize_t n = ::send(fd_, data + done, length - done, send_flags());
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            if (n == 0) throw OpenError(OpenError::Kind::Transport);
+            done += static_cast<size_t>(n);
+        }
+        return length;
+    }
+
+private:
+    int fd_;
+};
+
+class SocksUdpLandingStream : public InboundStream {
+public:
+    SocksUdpLandingStream(int control_fd, int udp_fd, sockaddr_storage relay_addr,
+                          socklen_t relay_len, Destination destination)
+        : control_fd_(control_fd),
+          udp_fd_(udp_fd),
+          relay_addr_(relay_addr),
+          relay_len_(relay_len),
+          destination_(std::move(destination)) {}
+
+    ~SocksUdpLandingStream() override {
+        if (udp_fd_ >= 0) {
+            ::shutdown(udp_fd_, SHUT_RDWR);
+            ::close(udp_fd_);
+        }
+        if (control_fd_ >= 0) {
+            ::shutdown(control_fd_, SHUT_RDWR);
+            ::close(control_fd_);
+        }
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        uint8_t raw[65'535];
+        for (;;) {
+            pollfd pfds[2]{};
+            pfds[0].fd = udp_fd_;
+            pfds[0].events = POLLIN;
+            pfds[1].fd = control_fd_;
+            pfds[1].events = POLLIN;
+
+            int prc = ::poll(pfds, 2, 3000);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return 0;
+            }
+            if (prc == 0) {
+                return 0;  // idle UDP timeout
+            }
+            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                uint8_t dummy = 0;
+                ssize_t cn = ::recv(control_fd_, &dummy, 1, 0);
+                if (cn <= 0 && !(cn < 0 && errno == EINTR)) {
+                    return 0;  // control connection closed
+                }
+            }
+            if (!(pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+                continue;
+            }
+
+            sockaddr_storage from{};
+            socklen_t from_len = sizeof(from);
+            ssize_t n = ::recvfrom(udp_fd_, raw, sizeof(raw), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            if (n == 0) continue;
+
+            auto hdr = parse_udp_header(raw, static_cast<size_t>(n));
+            if (!hdr.has_value()) continue;
+            size_t payload_len = static_cast<size_t>(n) - hdr->payload_offset;
+            size_t copy_len = std::min(capacity, payload_len);
+            if (copy_len > 0) {
+                std::memcpy(buffer, raw + hdr->payload_offset, copy_len);
+            }
+            return copy_len;
+        }
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        auto wrapped = wrap_udp_header(destination_.host, destination_.port, data, length);
+        if (!wrapped.has_value()) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        for (;;) {
+            ssize_t n = ::sendto(udp_fd_, wrapped->data(), wrapped->size(), send_flags(),
+                                 reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            return length;
+        }
+    }
+
+private:
+    int control_fd_;
+    int udp_fd_;
+    sockaddr_storage relay_addr_;
+    socklen_t relay_len_;
+    Destination destination_;
 };
 
 }  // namespace
@@ -148,15 +406,25 @@ SocksInbound::~SocksInbound() {
 }
 
 bool SocksInbound::listen(const std::string& address, uint16_t port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    std::string clean_addr = strip_brackets(address);
+    sockaddr_storage ss{};
+    socklen_t ss_len = 0;
+    int family = 0;
+    if (!parse_ip_sockaddr(clean_addr, port, ss, ss_len, family)) {
+        return false;
+    }
+
+    int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) return false;
     int yes = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in bind_addr{};
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, address.c_str(), &bind_addr.sin_addr) != 1 ||
-        ::bind(fd, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0 ||
+    if (family == AF_INET6) {
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
+            ::close(fd);
+            return false;
+        }
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
         ::listen(fd, 64) < 0) {
         ::close(fd);
         return false;
@@ -164,6 +432,11 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
     listen_fd_ = fd;
     accept_thread_ = std::thread([this]() { serve(); });
     return true;
+}
+
+uint16_t SocksInbound::bound_port() const {
+    if (listen_fd_ < 0) return 0;
+    return local_socket_endpoint(listen_fd_).second;
 }
 
 void SocksInbound::add_user(const SocksAccount& account) {
@@ -192,6 +465,7 @@ void SocksInbound::serve() {
             if (stopping_.load()) break;
             continue;
         }
+        set_socket_nosigpipe(fd, /*tcp=*/true);
         std::thread([this, fd]() { handle_connection(fd); }).detach();
     }
 }
@@ -222,11 +496,17 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
         uint8_t user_length = 0;
         if (!read_exact(fd, &user_length, 1)) return false;
         std::string user(user_length, '\0');
-        if (!read_exact(fd, reinterpret_cast<uint8_t*>(user.data()), user_length)) return false;
+        if (user_length > 0 &&
+            !read_exact(fd, reinterpret_cast<uint8_t*>(user.data()), user_length)) {
+            return false;
+        }
         uint8_t pass_length = 0;
         if (!read_exact(fd, &pass_length, 1)) return false;
         std::string pass(pass_length, '\0');
-        if (!read_exact(fd, reinterpret_cast<uint8_t*>(pass.data()), pass_length)) return false;
+        if (pass_length > 0 &&
+            !read_exact(fd, reinterpret_cast<uint8_t*>(pass.data()), pass_length)) {
+            return false;
+        }
 
         std::lock_guard<std::mutex> lock(users_mutex_);
         auto it = by_name_.find(user);
@@ -262,11 +542,15 @@ void SocksInbound::handle_connection(int fd) {
         return;
     }
     const auto& [host, port] = *address;
+    const auto [local_host, local_port] = local_socket_endpoint(fd);
+    (void)local_port;
+    const std::string zero_host =
+        (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
     switch (request[1]) {
         case 1:  // CONNECT
             if (port == 0) {
-                write_reply(fd, 8, "0.0.0.0", 0);
+                write_reply(fd, 8, zero_host, 0);
                 ::close(fd);
                 return;
             }
@@ -276,7 +560,7 @@ void SocksInbound::handle_connection(int fd) {
             handle_associate(fd, Destination{host, port, Transport::Udp}, email);
             return;
         default:
-            write_reply(fd, 7, "0.0.0.0", 0);
+            write_reply(fd, 7, zero_host, 0);
             ::close(fd);
             return;
     }
@@ -284,8 +568,10 @@ void SocksInbound::handle_connection(int fd) {
 
 void SocksInbound::handle_connect(int fd, const Destination& destination,
                                   const std::string& email) {
+    const auto [local_host, local_port] = local_socket_endpoint(fd);
+    (void)local_port;
     auto stream = std::make_shared<SocksTcpStream>(fd);
-    stream->note_bound("127.0.0.1", 0);
+    stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
 
     std::vector<Rule> no_rules;
@@ -294,28 +580,164 @@ void SocksInbound::handle_connect(int fd, const Destination& destination,
 
 void SocksInbound::handle_associate(int fd, const Destination& source,
                                     const std::string& email) {
-    // RFC 1928 UDP ASSOCIATE: reply with the relay endpoint, then keep the
-    // control connection open while the association lives.
-    sockaddr_in peer{};
-    socklen_t peer_length = sizeof(peer);
-    ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    // RFC 1928 UDP ASSOCIATE: reply with the relay endpoint on the same
+    // local address family the client reached us on, then keep the control
+    // connection open while the association lives.
     (void)source;
+    const auto [local_host, local_port] = local_socket_endpoint(fd);
+    (void)local_port;
+    const std::string zero_host =
+        (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
-    if (!association.start(peer.sin_addr.s_addr)) {
-        write_reply(fd, 1, "0.0.0.0", 0);
-        ::close(fd);
-        return;
+    if (!association.start(local_host)) {
+        write_reply(fd, 1, zero_host, 0);
+        return;  // UdpAssociate destructor closes fd
     }
 
-    // The reply carries the relay address; the client sends UDP there.
-    write_reply(fd, 0, "127.0.0.1", association.relay_port());
+    write_reply(fd, 0, local_host, association.relay_port());
 
-    // Hold the control connection until the client closes it, then the
-    // association destructor stops the relay.
     uint8_t byte;
     while (::recv(fd, &byte, 1, 0) > 0) {
     }
+}
+
+LandFn make_socks_landing(SocksLandingConfig config) {
+    return [cfg = std::move(config)](const Destination& destination) -> std::shared_ptr<InboundStream> {
+        if (cfg.address.empty() || cfg.port == 0 || destination.host.empty() ||
+            destination.port == 0) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        auto candidates = resolve_endpoint_ips(cfg.address, cfg.dns);
+        if (candidates.empty()) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        int control_fd = -1;
+        int control_family = 0;
+        std::string server_ip;
+        for (const auto& ip : candidates) {
+            int fam = 0;
+            int fd = connect_tcp_timeout(ip, cfg.port, kLandingTimeoutMs, fam);
+            if (fd >= 0) {
+                control_fd = fd;
+                control_family = fam;
+                server_ip = ip;
+                break;
+            }
+        }
+        if (control_fd < 0) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        if (!socks_client_authenticate(control_fd, cfg.user, cfg.pass)) {
+            ::close(control_fd);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        if (destination.transport == Transport::Tcp) {
+            std::vector<uint8_t> req{0x05, 0x01, 0x00};
+            if (!append_address(destination.host, destination.port, req) ||
+                !write_all(control_fd, req.data(), req.size())) {
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+
+            uint8_t reply_hdr[4];
+            if (!read_exact(control_fd, reply_hdr, 4) || reply_hdr[0] != 0x05 ||
+                reply_hdr[1] != 0x00) {
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            if (!read_address(control_fd, reply_hdr[3]).has_value()) {
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+
+            // Clear receive timeout for steady-state TCP relay.
+            struct timeval zero_tv{};
+            ::setsockopt(control_fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+            return std::make_shared<SocksTcpLandingStream>(control_fd);
+        }
+
+        // Transport::Udp: negotiate UDP ASSOCIATE on the TCP control channel.
+        std::vector<uint8_t> req{0x05, 0x03, 0x00};
+        const std::string zero_bind = (control_family == AF_INET6) ? "::" : "0.0.0.0";
+        if (!append_address(zero_bind, 0, req) ||
+            !write_all(control_fd, req.data(), req.size())) {
+            ::close(control_fd);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        uint8_t reply_hdr[4];
+        if (!read_exact(control_fd, reply_hdr, 4) || reply_hdr[0] != 0x05 ||
+            reply_hdr[1] != 0x00) {
+            ::close(control_fd);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        auto bound = read_address(control_fd, reply_hdr[3]);
+        if (!bound.has_value() || bound->second == 0) {
+            ::close(control_fd);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        std::string relay_host = strip_brackets(bound->first);
+        if (is_unspecified_ip(relay_host)) {
+            relay_host = server_ip;
+        }
+
+        sockaddr_storage relay_addr{};
+        socklen_t relay_len = 0;
+        int relay_family = 0;
+        if (!parse_ip_sockaddr(relay_host, bound->second, relay_addr, relay_len, relay_family)) {
+            auto relay_ips = resolve_endpoint_ips(relay_host, cfg.dns);
+            bool ok = false;
+            for (const auto& rip : relay_ips) {
+                if (parse_ip_sockaddr(rip, bound->second, relay_addr, relay_len, relay_family)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        }
+
+        int udp_fd = ::socket(relay_family, SOCK_DGRAM, 0);
+        if (udp_fd < 0) {
+            ::close(control_fd);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        set_socket_nosigpipe(udp_fd, /*tcp=*/false);
+        if (relay_family == AF_INET6) {
+            int yes = 1;
+            ::setsockopt(udp_fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+            sockaddr_in6 local6{};
+            local6.sin6_family = AF_INET6;
+            local6.sin6_addr = in6addr_any;
+            local6.sin6_port = 0;
+            if (::bind(udp_fd, reinterpret_cast<const sockaddr*>(&local6), sizeof(local6)) < 0) {
+                ::close(udp_fd);
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        } else {
+            sockaddr_in local4{};
+            local4.sin_family = AF_INET;
+            local4.sin_addr.s_addr = htonl(INADDR_ANY);
+            local4.sin_port = 0;
+            if (::bind(udp_fd, reinterpret_cast<const sockaddr*>(&local4), sizeof(local4)) < 0) {
+                ::close(udp_fd);
+                ::close(control_fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        }
+
+        return std::make_shared<SocksUdpLandingStream>(control_fd, udp_fd, relay_addr, relay_len,
+                                                       destination);
+    };
 }
 
 }  // namespace kerlico

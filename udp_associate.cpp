@@ -1,10 +1,11 @@
 //! SOCKS5 UDP ASSOCIATE relay (RFC 1928 §7). One control connection owns a
-//! bound UDP socket; each client datagram carries the 10-byte header (RSV FRAG
-//! ATYP DST.ADDR DST.PORT). One Handoff per target: client payloads queue on
-//! the flow, replies re-wrap to the association endpoint, and the outbound
-//! module dials the target like any UDP destination.
+//! bound UDP socket (IPv4 or IPv6); each client datagram carries the SOCKS5
+//! UDP header (RSV FRAG ATYP DST.ADDR DST.PORT). One Handoff per target:
+//! client payloads queue on the flow, replies re-wrap to the association
+//! endpoint, and the outbound module dials the target like any UDP destination.
 
 #include "socks.hpp"
+#include "socks_wire.hpp"
 
 #include <arpa/inet.h>
 #include <condition_variable>
@@ -14,73 +15,27 @@ namespace kerlico {
 
 namespace {
 
-struct UdpHeader {
-    std::string host;
-    uint16_t port;
-    size_t payload;
-};
+using socks_wire::parse_udp_header;
+using socks_wire::send_flags;
+using socks_wire::set_socket_nosigpipe;
+using socks_wire::strip_brackets;
+using socks_wire::wrap_udp_header;
 
-std::optional<UdpHeader> parse_udp_header(const uint8_t* data, size_t length) {
-    if (length < 4 || data[0] != 0 || data[1] != 0) return std::nullopt;
-    if (data[2] != 0) return std::nullopt;  // fragmentation is refused
-    size_t at = 3;
-    std::string host;
-    switch (data[at]) {
-        case 1: {
-            if (length < at + 1 + 4 + 2) return std::nullopt;
-            char text[INET_ADDRSTRLEN];
-            ::inet_ntop(AF_INET, data + at + 1, text, sizeof(text));
-            host = text;
-            at += 1 + 4;
-            break;
-        }
-        case 3: {
-            uint8_t name_length = data[at + 1];
-            if (length < at + 2 + name_length + 2) return std::nullopt;
-            host.assign(reinterpret_cast<const char*>(data) + at + 2, name_length);
-            at += 2 + name_length;
-            break;
-        }
-        case 4: {
-            if (length < at + 1 + 16 + 2) return std::nullopt;
-            char text[INET6_ADDRSTRLEN];
-            ::inet_ntop(AF_INET6, data + at + 1, text, sizeof(text));
-            host = text;
-            at += 1 + 16;
-            break;
-        }
-        default:
-            return std::nullopt;
+bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
+    if (a.ss_family != b.ss_family) return false;
+    if (a.ss_family == AF_INET) {
+        const auto* a4 = reinterpret_cast<const sockaddr_in*>(&a);
+        const auto* b4 = reinterpret_cast<const sockaddr_in*>(&b);
+        return a4->sin_port == b4->sin_port && a4->sin_addr.s_addr == b4->sin_addr.s_addr;
     }
-    uint16_t port = (uint16_t(data[at]) << 8) | data[at + 1];
-    at += 2;
-    return UdpHeader{std::move(host), port, at};
-}
-
-std::vector<uint8_t> wrap_udp_header(const std::string& host, uint16_t port,
-                                     const uint8_t* payload, size_t length) {
-    std::vector<uint8_t> out;
-    out.reserve(length + 22);
-    out.push_back(0);
-    out.push_back(0);
-    out.push_back(0);
-    uint8_t address[16];
-    if (host.find(':') == std::string::npos) {
-        out.push_back(1);
-        ::inet_pton(AF_INET, host.c_str(), address);
-        out.insert(out.end(), address, address + 4);
-    } else {
-        out.push_back(4);
-        ::inet_pton(AF_INET6, host.c_str(), address);
-        out.insert(out.end(), address, address + 16);
+    if (a.ss_family == AF_INET6) {
+        const auto* a6 = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* b6 = reinterpret_cast<const sockaddr_in6*>(&b);
+        return a6->sin6_port == b6->sin6_port &&
+               std::memcmp(&a6->sin6_addr, &b6->sin6_addr, sizeof(in6_addr)) == 0;
     }
-    out.push_back(uint8_t(port >> 8));
-    out.push_back(uint8_t(port));
-    out.insert(out.end(), payload, payload + length);
-    return out;
+    return false;
 }
-
-}  // namespace
 
 /// One per-target UDP flow. Client payloads for this target queue here; the
 /// outbound's copy loop reads them, and its replies arrive through `write`.
@@ -93,19 +48,22 @@ public:
         ready_.wait(lock, [&] { return !pending_.empty() || closed_; });
         if (pending_.empty()) return 0;
         size_t n = std::min(capacity, pending_.front().size());
-        std::memcpy(buffer, pending_.front().data(), n);
+        if (n > 0) {
+            std::memcpy(buffer, pending_.front().data(), n);
+        }
         pending_.pop_front();
         return n;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        on_reply_(data, length);
+        if (on_reply_) on_reply_(data, length);
         return length;
     }
 
     void push(std::vector<uint8_t> payload) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) return;
             pending_.push_back(std::move(payload));
         }
         ready_.notify_all();
@@ -119,7 +77,6 @@ public:
         ready_.notify_all();
     }
 
-    // Installs the reply callback: wraps and sends the datagram to the client.
     void set_reply(std::function<void(const uint8_t*, size_t)> on_reply) {
         on_reply_ = std::move(on_reply);
     }
@@ -134,117 +91,200 @@ private:
     std::function<void(const uint8_t*, size_t)> on_reply_;
 };
 
-void UdpAssociate::handle_client_packet(const uint8_t* data, size_t length,
-                                        const sockaddr_in& from) {
+}  // namespace
+
+struct UdpAssociate::State {
+    int relay_fd{-1};
+    std::atomic<bool> stopping{false};
+
+    std::mutex endpoint_mutex;
+    sockaddr_storage client{};
+    socklen_t client_len{0};
+    bool has_client{false};
+
+    std::mutex targets_mutex;
+    std::map<std::string, std::shared_ptr<UdpTargetStream>> targets;
+};
+
+void UdpAssociate::handle_client_packet(const uint8_t* data, size_t length) {
     auto header = parse_udp_header(data, length);
     if (!header.has_value() || header->port == 0) return;
-    (void)from;
 
-    std::string key = header->host + ":" + std::to_string(header->port);
+    std::string key = header->host + "|" + std::to_string(header->port);
+    auto state = state_;
 
     std::shared_ptr<UdpTargetStream> stream;
     {
-        std::lock_guard<std::mutex> lock(targets_mutex_);
-        auto it = targets_.find(key);
-        if (it == targets_.end()) {
+        std::lock_guard<std::mutex> lock(state->targets_mutex);
+        if (state->stopping.load()) return;
+        auto it = state->targets.find(key);
+        if (it == state->targets.end()) {
             stream = std::make_shared<UdpTargetStream>();
-            auto relay_fd = relay_fd_;
-            auto self = this;
-            stream->set_reply([self, relay_fd, host = header->host, port = header->port](
+            stream->set_reply([state, host = header->host, port = header->port](
                                   const uint8_t* payload, size_t payload_length) {
-                std::lock_guard<std::mutex> lock(self->endpoint_mutex_);
-                if (!self->has_client_) return;
+                std::lock_guard<std::mutex> lock(state->endpoint_mutex);
+                if (state->stopping.load() || !state->has_client || state->relay_fd < 0) return;
                 auto packet = wrap_udp_header(host, port, payload, payload_length);
-                ::sendto(relay_fd, packet.data(), packet.size(), 0,
-                         reinterpret_cast<sockaddr*>(&self->client_), sizeof(self->client_));
+                if (!packet.has_value()) return;
+                ::sendto(state->relay_fd, packet->data(), packet->size(), send_flags(),
+                         reinterpret_cast<const sockaddr*>(&state->client), state->client_len);
             });
-            targets_[key] = stream;
+            state->targets[key] = stream;
 
             Handoff flow{node_tag_, email_,
                          Destination{header->host, header->port, Transport::Udp}, stream};
-            std::thread([this, flow = std::move(flow), key]() mutable {
-                std::vector<Rule> no_rules;
-                outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_,
-                                   std::nullopt);
-                // The copy loop ended (idle target). Drop the flow so the
-                // next packet for this target opens a fresh one.
-                std::lock_guard<std::mutex> lock(targets_mutex_);
-                auto it = targets_.find(key);
-                if (it != targets_.end()) targets_.erase(it);
+            Outbound* outbound_ptr = &outbound_;
+            Stats* stats_ptr = &stats_;
+            std::thread([state, outbound_ptr, stats_ptr, flow = std::move(flow), key]() mutable {
+                if (!state->stopping.load()) {
+                    std::vector<Rule> no_rules;
+                    outbound_ptr->dispatch(std::move(flow), no_rules, OutboundChoice::Default,
+                                           *stats_ptr, std::nullopt);
+                }
+                std::lock_guard<std::mutex> lock(state->targets_mutex);
+                auto erase_it = state->targets.find(key);
+                if (erase_it != state->targets.end()) state->targets.erase(erase_it);
             }).detach();
         } else {
             stream = it->second;
         }
     }
 
-    std::vector<uint8_t> payload(data + header->payload, data + length);
+    std::vector<uint8_t> payload(data + header->payload_offset, data + length);
     stream->push(std::move(payload));
 }
 
 void UdpAssociate::receive_loop() {
     uint8_t buffer[65'535];
-    while (!stopping_.load()) {
-        sockaddr_in from{};
+    while (!state_->stopping.load()) {
+        sockaddr_storage from{};
         socklen_t from_length = sizeof(from);
-        ssize_t n = ::recvfrom(relay_fd_, buffer, sizeof(buffer), 0,
+        ssize_t n = ::recvfrom(state_->relay_fd, buffer, sizeof(buffer), 0,
                                reinterpret_cast<sockaddr*>(&from), &from_length);
         if (n <= 0) {
-            if (stopping_.load()) break;
+            if (state_->stopping.load()) break;
             continue;
         }
 
         // First valid source becomes the association endpoint (RFC 1928):
         // later packets from other addresses are dropped.
         {
-            std::lock_guard<std::mutex> lock(endpoint_mutex_);
-            if (!has_client_) {
-                client_ = from;
-                has_client_ = true;
-            } else if (client_.sin_addr.s_addr != from.sin_addr.s_addr ||
-                       client_.sin_port != from.sin_port) {
+            std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+            if (!state_->has_client) {
+                state_->client = from;
+                state_->client_len = from_length;
+                state_->has_client = true;
+            } else if (!same_sockaddr(state_->client, from)) {
                 continue;
             }
         }
 
-        handle_client_packet(buffer, static_cast<size_t>(n), from);
+        handle_client_packet(buffer, static_cast<size_t>(n));
     }
 }
 
 UdpAssociate::UdpAssociate(int control_fd, std::string email, Outbound& outbound,
                            Stats& stats, std::string node_tag)
-    : control_fd_(control_fd), email_(std::move(email)), node_tag_(std::move(node_tag)),
-      outbound_(outbound), stats_(stats) {}
+    : control_fd_(control_fd),
+      email_(std::move(email)),
+      node_tag_(std::move(node_tag)),
+      outbound_(outbound),
+      stats_(stats),
+      state_(std::make_shared<State>()) {}
 
 UdpAssociate::~UdpAssociate() {
-    stopping_.store(true);
-    if (relay_fd_ >= 0) {
-        ::shutdown(relay_fd_, SHUT_RDWR);
-        ::close(relay_fd_);
+    state_->stopping.store(true);
+    {
+        std::lock_guard<std::mutex> lock(state_->targets_mutex);
+        for (auto& [key, target] : state_->targets) {
+            (void)key;
+            if (target) target->close_input();
+        }
+        state_->targets.clear();
+    }
+    int rfd = -1;
+    {
+        std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+        rfd = state_->relay_fd;
+        state_->relay_fd = -1;
+    }
+    if (rfd >= 0) {
+        ::shutdown(rfd, SHUT_RDWR);
+        ::close(rfd);
     }
     if (reply_thread_.joinable()) reply_thread_.join();
-    ::close(control_fd_);
+    if (control_fd_ >= 0) ::close(control_fd_);
 }
 
 uint16_t UdpAssociate::relay_port() const {
-    sockaddr_in bound{};
+    std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+    if (state_->relay_fd < 0) return 0;
+    sockaddr_storage bound{};
     socklen_t length = sizeof(bound);
-    if (::getsockname(relay_fd_, reinterpret_cast<sockaddr*>(&bound), &length) < 0) return 0;
-    return ntohs(bound.sin_port);
+    if (::getsockname(state_->relay_fd, reinterpret_cast<sockaddr*>(&bound), &length) < 0) {
+        return 0;
+    }
+    if (bound.ss_family == AF_INET) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(&bound)->sin_port);
+    }
+    if (bound.ss_family == AF_INET6) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&bound)->sin6_port);
+    }
+    return 0;
 }
 
 bool UdpAssociate::start(uint32_t client_ip) {
-    relay_fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (relay_fd_ < 0) return false;
-    sockaddr_in bind_addr{};
-    bind_addr.sin_family = AF_INET;
-    // Bind on the address the client reached us on; port 0 picks a free one.
-    bind_addr.sin_addr.s_addr = client_ip;
-    bind_addr.sin_port = 0;
-    if (::bind(relay_fd_, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0) {
-        return false;
+    in_addr addr{};
+    addr.s_addr = client_ip;
+    char text[INET_ADDRSTRLEN];
+    if (::inet_ntop(AF_INET, &addr, text, sizeof(text)) == nullptr) return false;
+    return start(std::string(text));
+}
+
+bool UdpAssociate::start(const std::string& bind_host) {
+    std::string clean = strip_brackets(bind_host);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) return false;
+        set_socket_nosigpipe(fd, /*tcp=*/false);
+        sockaddr_in bind_addr{};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr = v4;
+        bind_addr.sin_port = 0;
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0) {
+            ::close(fd);
+            return false;
+        }
+        state_->relay_fd = fd;
+        reply_thread_ = std::thread([this]() { receive_loop(); });
+        return true;
     }
-    reply_thread_ = std::thread([this]() { receive_loop(); });
-    return true;
+
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
+        int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
+        if (fd < 0) return false;
+        set_socket_nosigpipe(fd, /*tcp=*/false);
+        int yes = 1;
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
+            ::close(fd);
+            return false;
+        }
+        sockaddr_in6 bind_addr{};
+        bind_addr.sin6_family = AF_INET6;
+        bind_addr.sin6_addr = v6;
+        bind_addr.sin6_port = 0;
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0) {
+            ::close(fd);
+            return false;
+        }
+        state_->relay_fd = fd;
+        reply_thread_ = std::thread([this]() { receive_loop(); });
+        return true;
+    }
+
+    return false;
 }
 
 }  // namespace kerlico

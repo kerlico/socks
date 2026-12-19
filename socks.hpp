@@ -1,10 +1,11 @@
 #pragma once
 
-/// SOCKS5 inbound node (RFC 1928): no-auth or username/password auth, CONNECT
-/// and UDP ASSOCIATE. The node authenticates, then hands each flow to the
-/// outbound module; it never dials.
+/// SOCKS5 inbound node and landing client dialer (RFC 1928 / RFC 1929):
+/// no-auth or username/password auth, CONNECT and UDP ASSOCIATE over IPv4/IPv6.
+/// The inbound node authenticates and hands each flow to the outbound module.
 
 #include "../core/domain.hpp"
+#include "../dns/dns.hpp"
 #include "../outbound/outbound.hpp"
 
 #include <atomic>
@@ -39,31 +40,26 @@ public:
                  std::string node_tag);
     ~UdpAssociate();
 
-    // Starts the relay threads. Returns false when the relay socket cannot bind.
+    // Starts the relay threads on an IPv4 interface address (network byte order).
     bool start(uint32_t client_ip);
+    // Starts the relay threads on an IPv4 or IPv6 local bind address.
+    bool start(const std::string& bind_host);
 
     // The relay port reported to the client in the SOCKS reply.
     uint16_t relay_port() const;
 
 private:
+    struct State;
     void receive_loop();
-    void handle_client_packet(const uint8_t* data, size_t length, const sockaddr_in& from);
+    void handle_client_packet(const uint8_t* data, size_t length);
 
     int control_fd_;
-    int relay_fd_{-1};
     std::string email_;
     std::string node_tag_;
     Outbound& outbound_;
     Stats& stats_;
+    std::shared_ptr<State> state_;
     std::thread reply_thread_;
-    std::atomic<bool> stopping_{false};
-    // The association endpoint: first valid source that sent a packet.
-    std::mutex endpoint_mutex_;
-    sockaddr_in client_{};
-    bool has_client_{false};
-    // Live per-target flows keyed by "host:port".
-    std::mutex targets_mutex_;
-    std::map<std::string, std::shared_ptr<class UdpTargetStream>> targets_;
 };
 
 class SocksInbound {
@@ -73,6 +69,7 @@ public:
     ~SocksInbound();
 
     bool listen(const std::string& address, uint16_t port);
+    uint16_t bound_port() const;
     void add_user(const SocksAccount& account);
     bool remove_user(const std::string& email);
 
@@ -93,5 +90,15 @@ private:
     std::mutex users_mutex_;
     std::map<std::string, SocksAccount> by_name_;  // user -> account
 };
+
+struct SocksLandingConfig {
+    std::string address;
+    uint16_t port{};
+    std::string user;  // empty for no-auth
+    std::string pass;
+    std::shared_ptr<DnsResolver> dns;  // used only to resolve `address` if it is a domain
+};
+
+LandFn make_socks_landing(SocksLandingConfig config);
 
 }  // namespace kerlico
