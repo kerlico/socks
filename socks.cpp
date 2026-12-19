@@ -430,8 +430,20 @@ SocksInbound::~SocksInbound() {
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
         ::close(listen_fd_);
+        listen_fd_ = -1;
     }
     if (accept_thread_.joinable()) accept_thread_.join();
+
+    std::unique_lock<std::mutex> lock(conn_mutex_);
+    for (int fd : active_fds_) {
+        ::shutdown(fd, SHUT_RDWR);
+    }
+    conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+}
+
+void SocksInbound::untrack_fd(int fd) {
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    active_fds_.erase(fd);
 }
 
 bool SocksInbound::listen(const std::string& address, uint16_t port) {
@@ -495,7 +507,24 @@ void SocksInbound::serve() {
             continue;
         }
         set_socket_nosigpipe(fd, /*tcp=*/true);
-        std::thread([this, fd]() { handle_connection(fd); }).detach();
+        {
+            std::lock_guard<std::mutex> lock(conn_mutex_);
+            if (stopping_.load()) {
+                ::close(fd);
+                break;
+            }
+            active_fds_.insert(fd);
+            ++active_workers_;
+        }
+        std::thread([this, fd]() {
+            handle_connection(fd);
+            {
+                std::lock_guard<std::mutex> lock(conn_mutex_);
+                active_fds_.erase(fd);
+                --active_workers_;
+            }
+            conn_cv_.notify_all();
+        }).detach();
     }
 }
 
@@ -556,17 +585,20 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
 void SocksInbound::handle_connection(int fd) {
     std::string email;
     if (!authenticate(fd, email)) {
+        untrack_fd(fd);
         ::close(fd);
         return;
     }
 
     uint8_t request[4];
     if (!read_exact(fd, request, 4) || request[0] != 5 || request[2] != 0) {
+        untrack_fd(fd);
         ::close(fd);
         return;
     }
     auto address = read_address(fd, request[3]);
     if (!address.has_value()) {
+        untrack_fd(fd);
         ::close(fd);
         return;
     }
@@ -580,6 +612,7 @@ void SocksInbound::handle_connection(int fd) {
         case 1:  // CONNECT
             if (port == 0) {
                 write_reply(fd, 8, zero_host, 0);
+                untrack_fd(fd);
                 ::close(fd);
                 return;
             }
@@ -590,6 +623,7 @@ void SocksInbound::handle_connection(int fd) {
             return;
         default:
             write_reply(fd, 7, zero_host, 0);
+            untrack_fd(fd);
             ::close(fd);
             return;
     }
@@ -605,6 +639,7 @@ void SocksInbound::handle_connect(int fd, const Destination& destination,
 
     std::vector<Rule> no_rules;
     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_, std::nullopt);
+    untrack_fd(fd);
 }
 
 void SocksInbound::handle_associate(int fd, const Destination& source,
@@ -621,6 +656,7 @@ void SocksInbound::handle_associate(int fd, const Destination& source,
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
     if (!association.start(local_host)) {
         write_reply(fd, 1, zero_host, 0);
+        untrack_fd(fd);
         return;  // UdpAssociate destructor closes fd
     }
 
@@ -629,6 +665,7 @@ void SocksInbound::handle_associate(int fd, const Destination& source,
     uint8_t byte;
     while (::recv(fd, &byte, 1, 0) > 0) {
     }
+    untrack_fd(fd);
 }
 
 LandFn make_socks_landing(SocksLandingConfig config) {

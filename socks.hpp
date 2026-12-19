@@ -9,6 +9,7 @@
 #include "../outbound/outbound.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <optional>
+#include <set>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -79,6 +81,7 @@ private:
     bool authenticate(int fd, std::string& email);
     void handle_connect(int fd, const Destination& destination, const std::string& email);
     void handle_associate(int fd, const Destination& source, const std::string& email);
+    void untrack_fd(int fd);
 
     std::string tag_;
     Outbound& outbound_;
@@ -87,6 +90,10 @@ private:
     int listen_fd_{-1};
     std::thread accept_thread_;
     std::atomic<bool> stopping_{false};
+    std::mutex conn_mutex_;
+    std::condition_variable conn_cv_;
+    std::set<int> active_fds_;
+    size_t active_workers_{0};
     std::mutex users_mutex_;
     std::map<std::string, SocksAccount> by_name_;  // user -> account
 };
