@@ -9,17 +9,24 @@
 
 #include <arpa/inet.h>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
+#include <string_view>
 
 namespace kerlico {
 
 namespace {
 
+using socks_wire::format_udp_header;
+using socks_wire::kMaxUdpHeaderLen;
 using socks_wire::parse_udp_header;
-using socks_wire::send_flags;
+using socks_wire::send_udp_datagram;
 using socks_wire::set_socket_nosigpipe;
 using socks_wire::strip_brackets;
-using socks_wire::wrap_udp_header;
+
+constexpr size_t kMaxTargetQueueBytes = 256 * 1024;
+constexpr size_t kMaxTargetQueuePackets = 256;
+constexpr size_t kMaxUdpTargets = 1024;
 
 bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
     if (a.ss_family != b.ss_family) return false;
@@ -37,8 +44,10 @@ bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
     return false;
 }
 
-/// One per-target UDP flow. Client payloads for this target queue here; the
-/// outbound's copy loop reads them, and its replies arrive through `write`.
+/// One per-target UDP flow. Client payloads for this target queue here (bounded
+/// by kMaxTargetQueueBytes / kMaxTargetQueuePackets so VmRSS stays capped under
+/// UDP floods); the outbound's copy loop reads them, and its replies arrive
+/// through `write`.
 class UdpTargetStream : public InboundStream {
 public:
     UdpTargetStream() = default;
@@ -47,11 +56,15 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [&] { return !pending_.empty() || closed_; });
         if (pending_.empty()) return 0;
-        size_t n = std::min(capacity, pending_.front().size());
-        if (n > 0) {
-            std::memcpy(buffer, pending_.front().data(), n);
-        }
+        auto pkt = std::move(pending_.front());
         pending_.pop_front();
+        queued_bytes_ -= pkt.size();
+        lock.unlock();
+
+        size_t n = std::min(capacity, pkt.size());
+        if (n > 0) {
+            std::memcpy(buffer, pkt.data(), n);
+        }
         return n;
     }
 
@@ -60,19 +73,27 @@ public:
         return length;
     }
 
-    void push(std::vector<uint8_t> payload) {
+    void push(const uint8_t* data, size_t length) {
+        if (length > kMaxTargetQueueBytes) return;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) return;
-            pending_.push_back(std::move(payload));
+            if (closed_ || pending_.size() >= kMaxTargetQueuePackets ||
+                queued_bytes_ + length > kMaxTargetQueueBytes) {
+                return;
+            }
+            queued_bytes_ += length;
+            pending_.emplace_back(data, data + length);
         }
-        ready_.notify_all();
+        ready_.notify_one();
     }
 
     void close_input() {
+        std::deque<std::vector<uint8_t>> drained;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = true;
+            drained.swap(pending_);
+            queued_bytes_ = 0;
         }
         ready_.notify_all();
     }
@@ -87,6 +108,7 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
+    size_t queued_bytes_{0};
     bool closed_{false};
     std::function<void(const uint8_t*, size_t)> on_reply_;
 };
@@ -103,39 +125,50 @@ struct UdpAssociate::State {
     bool has_client{false};
 
     std::mutex targets_mutex;
-    std::map<std::string, std::shared_ptr<UdpTargetStream>> targets;
+    std::map<std::string, std::shared_ptr<UdpTargetStream>, std::less<>> targets;
 };
 
 void UdpAssociate::handle_client_packet(const uint8_t* data, size_t length) {
     auto header = parse_udp_header(data, length);
-    if (!header.has_value() || header->port == 0) return;
+    if (!header.has_value() || header->port == 0 || header->host.size() > 255) return;
 
-    std::string key = header->host + "|" + std::to_string(header->port);
+    char key_buf[272];
+    std::memcpy(key_buf, header->host.data(), header->host.size());
+    int suffix_len = std::snprintf(key_buf + header->host.size(),
+                                   sizeof(key_buf) - header->host.size(), "|%u",
+                                   static_cast<unsigned>(header->port));
+    if (suffix_len <= 0) return;
+    std::string_view key_sv(key_buf, header->host.size() + static_cast<size_t>(suffix_len));
     auto state = state_;
 
     std::shared_ptr<UdpTargetStream> stream;
     {
         std::lock_guard<std::mutex> lock(state->targets_mutex);
         if (state->stopping.load()) return;
-        auto it = state->targets.find(key);
+        auto it = state->targets.find(key_sv);
         if (it == state->targets.end()) {
+            if (state->targets.size() >= kMaxUdpTargets) return;
+            std::string key(key_sv);
             stream = std::make_shared<UdpTargetStream>();
             stream->set_reply([state, host = header->host, port = header->port](
                                   const uint8_t* payload, size_t payload_length) {
+                uint8_t hdr[kMaxUdpHeaderLen];
+                size_t hdr_len = format_udp_header(host, port, hdr);
+                if (hdr_len == 0) return;
                 std::lock_guard<std::mutex> lock(state->endpoint_mutex);
                 if (state->stopping.load() || !state->has_client || state->relay_fd < 0) return;
-                auto packet = wrap_udp_header(host, port, payload, payload_length);
-                if (!packet.has_value()) return;
-                ::sendto(state->relay_fd, packet->data(), packet->size(), send_flags(),
-                         reinterpret_cast<const sockaddr*>(&state->client), state->client_len);
+                (void)send_udp_datagram(state->relay_fd, hdr, hdr_len, payload, payload_length,
+                                        reinterpret_cast<const sockaddr*>(&state->client),
+                                        state->client_len);
             });
-            state->targets[key] = stream;
+            state->targets.emplace(key, stream);
 
             Handoff flow{node_tag_, email_,
                          Destination{header->host, header->port, Transport::Udp}, stream};
             Outbound* outbound_ptr = &outbound_;
             Stats* stats_ptr = &stats_;
-            std::thread([state, outbound_ptr, stats_ptr, flow = std::move(flow), key]() mutable {
+            std::thread([state, outbound_ptr, stats_ptr, flow = std::move(flow),
+                         key = std::move(key)]() mutable {
                 if (!state->stopping.load()) {
                     std::vector<Rule> no_rules;
                     outbound_ptr->dispatch(std::move(flow), no_rules, OutboundChoice::Default,
@@ -150,8 +183,7 @@ void UdpAssociate::handle_client_packet(const uint8_t* data, size_t length) {
         }
     }
 
-    std::vector<uint8_t> payload(data + header->payload_offset, data + length);
-    stream->push(std::move(payload));
+    stream->push(data + header->payload_offset, length - header->payload_offset);
 }
 
 void UdpAssociate::receive_loop() {

@@ -11,7 +11,9 @@
 #include <netinet/tcp.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <utility>
 #include <vector>
 
@@ -36,11 +38,19 @@ inline void set_socket_nosigpipe(int fd, bool tcp) {
     }
 }
 
-inline std::string strip_brackets(const std::string& host) {
+inline constexpr size_t kMaxEncodedAddressLen = 1 + 1 + 255 + 2;  // 259 bytes
+inline constexpr size_t kMaxUdpHeaderLen = 3 + kMaxEncodedAddressLen;  // 262 bytes
+
+inline std::string_view strip_brackets_sv(std::string_view host) {
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
         return host.substr(1, host.size() - 2);
     }
     return host;
+}
+
+inline std::string strip_brackets(const std::string& host) {
+    auto stripped = strip_brackets_sv(host);
+    return std::string(stripped);
 }
 
 inline bool read_exact(int fd, uint8_t* buffer, size_t length) {
@@ -71,29 +81,46 @@ inline bool write_all(int fd, const uint8_t* data, size_t length) {
     return true;
 }
 
-// Appends [ATYP, ADDR..., PORT_BE(2)] preserving domain names as ATYP=0x03.
-inline bool append_address(const std::string& raw_host, uint16_t port, std::vector<uint8_t>& out) {
-    std::string host = strip_brackets(raw_host);
+// Encodes [ATYP, ADDR..., PORT_BE(2)] into `out` (up to kMaxEncodedAddressLen bytes),
+// preserving domain names as ATYP=0x03. Returns bytes written, or 0 on invalid host.
+inline size_t encode_address_to(std::string_view raw_host, uint16_t port, uint8_t* out) {
+    std::string_view host = strip_brackets_sv(raw_host);
+    if (host.empty() || host.size() > 255) return 0;
+
+    char cstr[256];
+    std::memcpy(cstr, host.data(), host.size());
+    cstr[host.size()] = '\0';
+
+    size_t pos = 0;
     in_addr v4{};
-    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
-        out.push_back(0x01);
-        const auto* bytes = reinterpret_cast<const uint8_t*>(&v4);
-        out.insert(out.end(), bytes, bytes + 4);
+    if (host.size() < INET_ADDRSTRLEN && ::inet_pton(AF_INET, cstr, &v4) == 1) {
+        out[pos++] = 0x01;
+        std::memcpy(out + pos, &v4, 4);
+        pos += 4;
     } else {
         in6_addr v6{};
-        if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-            out.push_back(0x04);
-            const auto* bytes = reinterpret_cast<const uint8_t*>(&v6);
-            out.insert(out.end(), bytes, bytes + 16);
+        if (host.size() < INET6_ADDRSTRLEN && ::inet_pton(AF_INET6, cstr, &v6) == 1) {
+            out[pos++] = 0x04;
+            std::memcpy(out + pos, &v6, 16);
+            pos += 16;
         } else {
-            if (host.empty() || host.size() > 255) return false;
-            out.push_back(0x03);
-            out.push_back(static_cast<uint8_t>(host.size()));
-            out.insert(out.end(), host.begin(), host.end());
+            out[pos++] = 0x03;
+            out[pos++] = static_cast<uint8_t>(host.size());
+            std::memcpy(out + pos, host.data(), host.size());
+            pos += host.size();
         }
     }
-    out.push_back(static_cast<uint8_t>(port >> 8));
-    out.push_back(static_cast<uint8_t>(port & 0xFF));
+    out[pos++] = static_cast<uint8_t>(port >> 8);
+    out[pos++] = static_cast<uint8_t>(port & 0xFF);
+    return pos;
+}
+
+// Appends [ATYP, ADDR..., PORT_BE(2)] preserving domain names as ATYP=0x03.
+inline bool append_address(const std::string& raw_host, uint16_t port, std::vector<uint8_t>& out) {
+    uint8_t buf[kMaxEncodedAddressLen];
+    size_t n = encode_address_to(raw_host, port, buf);
+    if (n == 0) return false;
+    out.insert(out.end(), buf, buf + n);
     return true;
 }
 
@@ -173,14 +200,54 @@ inline std::optional<UdpHeader> parse_udp_header(const uint8_t* data, size_t len
     return UdpHeader{std::move(host), port, at};
 }
 
+// Formats [RSV(2)=0, FRAG=0, ATYP, ADDR..., PORT_BE(2)] onto a stack buffer (<= 262 bytes).
+// Returns header length, or 0 on invalid host.
+inline size_t format_udp_header(std::string_view raw_host, uint16_t port,
+                                uint8_t out[kMaxUdpHeaderLen]) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    size_t addr_len = encode_address_to(raw_host, port, out + 3);
+    return addr_len == 0 ? 0 : (3 + addr_len);
+}
+
+// Sends [header, payload] in a single scatter-gather ::sendmsg syscall without copying payload.
+inline ssize_t send_udp_datagram(int fd, const uint8_t* header, size_t header_len,
+                                 const uint8_t* payload, size_t payload_len,
+                                 const sockaddr* dst, socklen_t dst_len) {
+    iovec iov[2]{};
+    iov[0].iov_base = const_cast<uint8_t*>(header);
+    iov[0].iov_len = header_len;
+    size_t iov_cnt = 1;
+    if (payload_len > 0 && payload != nullptr) {
+        iov[1].iov_base = const_cast<uint8_t*>(payload);
+        iov[1].iov_len = payload_len;
+        iov_cnt = 2;
+    }
+
+    msghdr msg{};
+    if (dst != nullptr && dst_len > 0) {
+        msg.msg_name = const_cast<sockaddr*>(dst);
+        msg.msg_namelen = dst_len;
+    }
+    msg.msg_iov = iov;
+    msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iov_cnt);
+
+    for (;;) {
+        ssize_t n = ::sendmsg(fd, &msg, send_flags());
+        if (n < 0 && errno == EINTR) continue;
+        return n;
+    }
+}
+
 inline std::optional<std::vector<uint8_t>> wrap_udp_header(const std::string& host, uint16_t port,
                                                            const uint8_t* payload, size_t length) {
+    uint8_t hdr[kMaxUdpHeaderLen];
+    size_t hdr_len = format_udp_header(host, port, hdr);
+    if (hdr_len == 0) return std::nullopt;
     std::vector<uint8_t> out;
-    out.reserve(length + 24);
-    out.push_back(0);
-    out.push_back(0);
-    out.push_back(0);
-    if (!append_address(host, port, out)) return std::nullopt;
+    out.reserve(hdr_len + length);
+    out.insert(out.end(), hdr, hdr + hdr_len);
     if (length > 0 && payload != nullptr) {
         out.insert(out.end(), payload, payload + length);
     }

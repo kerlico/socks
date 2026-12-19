@@ -12,13 +12,17 @@ namespace kerlico {
 namespace {
 
 using socks_wire::append_address;
+using socks_wire::encode_address_to;
+using socks_wire::format_udp_header;
+using socks_wire::kMaxEncodedAddressLen;
+using socks_wire::kMaxUdpHeaderLen;
 using socks_wire::parse_udp_header;
 using socks_wire::read_address;
 using socks_wire::read_exact;
 using socks_wire::send_flags;
+using socks_wire::send_udp_datagram;
 using socks_wire::set_socket_nosigpipe;
 using socks_wire::strip_brackets;
-using socks_wire::wrap_udp_header;
 using socks_wire::write_all;
 
 std::pair<std::string, uint16_t> local_socket_endpoint(int fd) {
@@ -43,13 +47,17 @@ std::pair<std::string, uint16_t> local_socket_endpoint(int fd) {
 }
 
 void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port) {
-    std::vector<uint8_t> reply{5, status, 0};
-    if (!append_address(host, port, reply)) {
+    uint8_t reply[3 + kMaxEncodedAddressLen];
+    reply[0] = 5;
+    reply[1] = status;
+    reply[2] = 0;
+    size_t addr_len = encode_address_to(host, port, reply + 3);
+    if (addr_len == 0) {
         uint8_t fallback[] = {5, status, 0, 1, 0, 0, 0, 0, 0, 0};
         write_all(fd, fallback, sizeof(fallback));
         return;
     }
-    write_all(fd, reply.data(), reply.size());
+    write_all(fd, reply, 3 + addr_len);
 }
 
 /// The client's TCP control flow handed to the outbound module. The SOCKS
@@ -63,7 +71,7 @@ public:
     }
 
     void report_connect(bool ok) override {
-        if (replied_.exchange(true)) return;
+        if (reply_started_.exchange(true, std::memory_order_acq_rel)) return;
         if (ok) {
             write_reply(fd_, 0, local_host_, peer_port_);
         } else {
@@ -71,6 +79,7 @@ public:
                 (local_host_.find(':') != std::string::npos) ? "::" : "0.0.0.0";
             write_reply(fd_, 3, zero_host, 0);
         }
+        replied_.store(true, std::memory_order_release);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -92,6 +101,16 @@ public:
         return length;
     }
 
+    void close_write() override {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+    }
+
+    int splice_read_fd() const override { return fd_; }
+
+    int splice_write_fd() const override {
+        return replied_.load(std::memory_order_acquire) ? fd_ : -1;
+    }
+
     void note_bound(const std::string& host, uint16_t port) {
         local_host_ = host;
         peer_port_ = port;
@@ -101,6 +120,7 @@ private:
     int fd_;
     std::string local_host_{"0.0.0.0"};
     uint16_t peer_port_;
+    std::atomic<bool> reply_started_{false};
     std::atomic<bool> replied_{false};
 };
 
@@ -239,14 +259,18 @@ bool socks_client_authenticate(int fd, const std::string& user, const std::strin
     if (method_reply[1] == 0x00) return true;
     if (method_reply[1] != 0x02) return false;
 
-    std::vector<uint8_t> auth;
-    auth.reserve(3 + user.size() + pass.size());
-    auth.push_back(0x01);
-    auth.push_back(static_cast<uint8_t>(user.size()));
-    auth.insert(auth.end(), user.begin(), user.end());
-    auth.push_back(static_cast<uint8_t>(pass.size()));
-    auth.insert(auth.end(), pass.begin(), pass.end());
-    if (!write_all(fd, auth.data(), auth.size())) return false;
+    uint8_t auth[3 + 255 + 255];
+    size_t auth_len = 0;
+    auth[auth_len++] = 0x01;
+    auth[auth_len++] = static_cast<uint8_t>(user.size());
+    std::memcpy(auth + auth_len, user.data(), user.size());
+    auth_len += user.size();
+    auth[auth_len++] = static_cast<uint8_t>(pass.size());
+    if (!pass.empty()) {
+        std::memcpy(auth + auth_len, pass.data(), pass.size());
+        auth_len += pass.size();
+    }
+    if (!write_all(fd, auth, auth_len)) return false;
 
     uint8_t auth_reply[2];
     if (!read_exact(fd, auth_reply, 2)) return false;
@@ -289,6 +313,14 @@ public:
         }
         return length;
     }
+
+    void close_write() override {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+    }
+
+    int splice_read_fd() const override { return fd_; }
+
+    int splice_write_fd() const override { return fd_; }
 
 private:
     int fd_;
@@ -366,19 +398,16 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        auto wrapped = wrap_udp_header(destination_.host, destination_.port, data, length);
-        if (!wrapped.has_value()) {
+        uint8_t hdr[kMaxUdpHeaderLen];
+        size_t hdr_len = format_udp_header(destination_.host, destination_.port, hdr);
+        if (hdr_len == 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
-        for (;;) {
-            ssize_t n = ::sendto(udp_fd_, wrapped->data(), wrapped->size(), send_flags(),
-                                 reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            return length;
+        if (send_udp_datagram(udp_fd_, hdr, hdr_len, data, length,
+                              reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_) < 0) {
+            throw OpenError(OpenError::Kind::Transport);
         }
+        return length;
     }
 
 private:

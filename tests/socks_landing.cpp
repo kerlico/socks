@@ -304,16 +304,19 @@ int main() {
     client_dns_cfg.hosts["socks-proxy.local"] = {"127.0.0.1"};
     auto client_dns = std::make_shared<DnsResolver>(client_dns_cfg);
 
-    // 1. Direct TCP landing with password auth + domain ATYP=0x03 preservation.
+    // 1. Direct TCP landing with password auth + domain ATYP=0x03 preservation + splice fds + half-close.
     {
         auto dial = make_socks_landing(
             SocksLandingConfig{"socks-proxy.local", socks_port, "alice", "s3cr3t", client_dns});
         auto stream = dial(Destination{"echo.socks.test", tcp_echo, Transport::Tcp});
         assert(stream != nullptr);
+        assert(stream->splice_read_fd() >= 0);
+        assert(stream->splice_write_fd() >= 0);
 
         const char* msg = "hello socks5 landing tcp";
         assert(stream->write(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg)) ==
                std::strlen(msg));
+        stream->close_write();
         uint8_t reply[64]{};
         size_t got = stream->read(reply, sizeof(reply));
         assert(got == std::strlen(msg));
