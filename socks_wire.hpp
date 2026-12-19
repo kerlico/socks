@@ -86,6 +86,7 @@ inline bool write_all(int fd, const uint8_t* data, size_t length) {
 inline size_t encode_address_to(std::string_view raw_host, uint16_t port, uint8_t* out) {
     std::string_view host = strip_brackets_sv(raw_host);
     if (host.empty() || host.size() > 255) return 0;
+    if (std::memchr(host.data(), '\0', host.size()) != nullptr) return 0;
 
     char cstr[256];
     std::memcpy(cstr, host.data(), host.size());
@@ -143,6 +144,7 @@ inline std::optional<std::pair<std::string, uint16_t>> read_address(int fd, uint
         if (!read_exact(fd, &length, 1) || length == 0) return std::nullopt;
         host.resize(length);
         if (!read_exact(fd, reinterpret_cast<uint8_t*>(host.data()), length)) return std::nullopt;
+        if (std::memchr(host.data(), '\0', length) != nullptr) return std::nullopt;
     } else {
         return std::nullopt;
     }
@@ -178,6 +180,7 @@ inline std::optional<UdpHeader> parse_udp_header(const uint8_t* data, size_t len
             if (length < at + 2) return std::nullopt;
             uint8_t name_length = data[at + 1];
             if (name_length == 0 || length < at + 2 + name_length + 2) return std::nullopt;
+            if (std::memchr(data + at + 2, '\0', name_length) != nullptr) return std::nullopt;
             host.assign(reinterpret_cast<const char*>(data) + at + 2, name_length);
             at += 2 + name_length;
             break;

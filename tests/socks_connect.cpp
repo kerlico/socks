@@ -2,10 +2,12 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <thread>
 #include <unistd.h>
 
@@ -132,6 +134,126 @@ int main() {
     size_t n = client.receive(reply, sizeof(reply));
     assert(n == std::strlen(payload));
     assert(std::memcmp(reply, payload, n) == 0);
+
+    // Regression 1: ATYP=0x03 domain containing embedded NUL byte must be rejected.
+    {
+        SocksClient bad(socks_port);
+        assert(bad.greet_noauth());
+        const uint8_t bad_req[] = {
+            5, 1, 0, 3, 9, 'e', 'v', 'i', 'l', '\0', '.', 'c', 'o', 'm', 0x00, 0x50};
+        assert(::send(bad.fd, bad_req, sizeof(bad_req), 0) == static_cast<ssize_t>(sizeof(bad_req)));
+        struct timeval tv{2, 0};
+        ::setsockopt(bad.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        uint8_t rep[16]{};
+        assert(::recv(bad.fd, rep, sizeof(rep), 0) <= 0);
+    }
+
+    // Regression 2: sniff=true on SOCKS5 IP literal MUST NOT deadlock (both
+    // client-first HTTP sniffing AND server-first banner protocol with 200ms fallback).
+    {
+        uint16_t sniff_socks_port = free_port();
+        uint16_t banner_port = free_port();
+        // Start a server-first banner server (like SSH/SMTP): speaks first on accept.
+        std::thread([banner_port]() {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            int yes = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(banner_port);
+            if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+                ::listen(fd, 4) < 0) {
+                ::close(fd);
+                return;
+            }
+            int c = ::accept(fd, nullptr, nullptr);
+            if (c >= 0) {
+                const char* banner = "SSH-2.0-kerlico\r\n";
+                ::send(c, banner, std::strlen(banner), 0);
+                ::close(c);
+            }
+            ::close(fd);
+        }).detach();
+
+        Stats sniff_stats;
+        Outbound sniff_outbound;
+        std::atomic<int> sniff_rule_hits{0};
+        sniff_outbound.add_landing_endpoint(
+            {"sniff-hit", [&](const Destination&) -> std::shared_ptr<InboundStream> {
+                 sniff_rule_hits.fetch_add(1);
+                 // Simple echo mock stream.
+                 class EchoMock : public InboundStream {
+                 public:
+                     size_t read(uint8_t* b, size_t cap) override {
+                         std::unique_lock<std::mutex> lk(mu_);
+                         cv_.wait(lk, [&] { return !buf_.empty() || closed_; });
+                         if (buf_.empty()) return 0;
+                         size_t k = std::min(cap, buf_.size());
+                         std::memcpy(b, buf_.data(), k);
+                         buf_.erase(0, k);
+                         return k;
+                     }
+                     size_t write(const uint8_t* d, size_t len) override {
+                         std::lock_guard<std::mutex> lk(mu_);
+                         buf_.append(reinterpret_cast<const char*>(d), len);
+                         cv_.notify_all();
+                         return len;
+                     }
+                     void close_write() override {
+                         std::lock_guard<std::mutex> lk(mu_);
+                         closed_ = true;
+                         cv_.notify_all();
+                     }
+                 private:
+                     std::mutex mu_;
+                     std::condition_variable cv_;
+                     std::string buf_;
+                     bool closed_{false};
+                 };
+                 return std::make_shared<EchoMock>();
+             }});
+        NodeRoute nr;
+        nr.sniff = true;
+        nr.default_choice = OutboundChoice::Default;
+        nr.rules = {Rule{{"full:sniff.socks.test"}, OutboundChoice::Landing, "sniff-hit"}};
+        sniff_outbound.set_node_route("sniff-socks", nr);
+
+        SocksInbound sniff_socks("sniff-socks", sniff_outbound, sniff_stats, false);
+        assert(sniff_socks.listen("127.0.0.1", sniff_socks_port));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // 2a. Client-first HTTP over IP literal: SOCKS reply arrives before sniff,
+        //     then Host header routes to `sniff-hit`.
+        {
+            SocksClient c(sniff_socks_port);
+            struct timeval tv{3, 0};
+            ::setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            assert(c.greet_noauth());
+            assert(c.connect_target(echo_port));
+            const char* http = "GET / HTTP/1.1\r\nHost: sniff.socks.test\r\n\r\n";
+            assert(c.send(http, std::strlen(http)));
+            uint8_t got[128]{};
+            ssize_t r = ::recv(c.fd, got, sizeof(got), 0);
+            assert(r == static_cast<ssize_t>(std::strlen(http)));
+            assert(std::memcmp(got, http, static_cast<size_t>(r)) == 0);
+            assert(sniff_rule_hits.load() == 1);
+        }
+
+        // 2b. Server-first protocol (SSH banner): client sends nothing after CONNECT,
+        //     200ms sniff timeout falls through cleanly and server banner arrives!
+        {
+            SocksClient c(sniff_socks_port);
+            struct timeval tv{3, 0};
+            ::setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            assert(c.greet_noauth());
+            assert(c.connect_target(banner_port));
+            uint8_t got[64]{};
+            ssize_t r = ::recv(c.fd, got, sizeof(got), 0);
+            assert(r == static_cast<ssize_t>(std::strlen("SSH-2.0-kerlico\r\n")));
+            assert(std::memcmp(got, "SSH-2.0-kerlico\r\n", static_cast<size_t>(r)) == 0);
+        }
+    }
 
     std::printf("socks connect end-to-end test ok\n");
     return 0;

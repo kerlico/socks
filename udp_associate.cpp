@@ -8,9 +8,12 @@
 #include "socks_wire.hpp"
 
 #include <arpa/inet.h>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <list>
+#include <poll.h>
 #include <string_view>
 
 namespace kerlico {
@@ -27,6 +30,39 @@ using socks_wire::strip_brackets;
 constexpr size_t kMaxTargetQueueBytes = 256 * 1024;
 constexpr size_t kMaxTargetQueuePackets = 256;
 constexpr size_t kMaxUdpTargets = 1024;
+constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(300);
+
+bool extract_ip_addr(const sockaddr_storage& ss, bool& is_v4, uint32_t& v4, in6_addr& v6) {
+    if (ss.ss_family == AF_INET) {
+        is_v4 = true;
+        v4 = reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr.s_addr;
+        return true;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto& a6 = reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            is_v4 = true;
+            std::memcpy(&v4, &a6.s6_addr[12], 4);
+            return true;
+        }
+        is_v4 = false;
+        v6 = a6;
+        return true;
+    }
+    return false;
+}
+
+bool same_ip(const sockaddr_storage& a, const sockaddr_storage& b) {
+    bool a_v4 = false, b_v4 = false;
+    uint32_t a4 = 0, b4 = 0;
+    in6_addr a6{}, b6{};
+    if (!extract_ip_addr(a, a_v4, a4, a6) || !extract_ip_addr(b, b_v4, b4, b6)) {
+        return false;
+    }
+    if (a_v4 != b_v4) return false;
+    if (a_v4) return a4 == b4;
+    return std::memcmp(&a6, &b6, sizeof(in6_addr)) == 0;
+}
 
 bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
     if (a.ss_family != b.ss_family) return false;
@@ -47,15 +83,21 @@ bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
 /// One per-target UDP flow. Client payloads for this target queue here (bounded
 /// by kMaxTargetQueueBytes / kMaxTargetQueuePackets so VmRSS stays capped under
 /// UDP floods); the outbound's copy loop reads them, and its replies arrive
-/// through `write`.
+/// through `write`. Idle targets expire after kUdpTargetIdleTimeout so the
+/// per-association target table cannot be permanently exhausted.
 class UdpTargetStream : public InboundStream {
 public:
-    UdpTargetStream() = default;
+    explicit UdpTargetStream(std::chrono::milliseconds idle_timeout = kUdpTargetIdleTimeout)
+        : idle_timeout_(idle_timeout) {}
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [&] { return !pending_.empty() || closed_; });
-        if (pending_.empty()) return 0;
+        bool ready = ready_.wait_for(lock, idle_timeout_,
+                                     [&] { return !pending_.empty() || closed_; });
+        if (!ready || pending_.empty()) {
+            closed_ = true;
+            return 0;
+        }
         auto pkt = std::move(pending_.front());
         pending_.pop_front();
         queued_bytes_ -= pkt.size();
@@ -73,18 +115,25 @@ public:
         return length;
     }
 
-    void push(const uint8_t* data, size_t length) {
-        if (length > kMaxTargetQueueBytes) return;
+    bool push(const uint8_t* data, size_t length) {
+        if (length > kMaxTargetQueueBytes) return true;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_ || pending_.size() >= kMaxTargetQueuePackets ||
+            if (closed_) return false;
+            if (pending_.size() >= kMaxTargetQueuePackets ||
                 queued_bytes_ + length > kMaxTargetQueueBytes) {
-                return;
+                return true;
             }
             queued_bytes_ += length;
             pending_.emplace_back(data, data + length);
         }
         ready_.notify_one();
+        return true;
+    }
+
+    bool is_closed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
     }
 
     void close_input() {
@@ -105,7 +154,8 @@ public:
     void report_connect(bool) override {}
 
 private:
-    std::mutex mutex_;
+    std::chrono::milliseconds idle_timeout_;
+    mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
     size_t queued_bytes_{0};
@@ -116,8 +166,16 @@ private:
 }  // namespace
 
 struct UdpAssociate::State {
+    struct WorkerEntry {
+        std::atomic<bool> done{false};
+        std::thread thread;
+    };
+
     int relay_fd{-1};
     std::atomic<bool> stopping{false};
+
+    sockaddr_storage control_peer{};
+    bool has_control_peer{false};
 
     std::mutex endpoint_mutex;
     sockaddr_storage client{};
@@ -126,81 +184,157 @@ struct UdpAssociate::State {
 
     std::mutex targets_mutex;
     std::map<std::string, std::shared_ptr<UdpTargetStream>, std::less<>> targets;
+
+    std::mutex workers_mutex;
+    std::list<std::unique_ptr<WorkerEntry>> workers;
 };
 
-void UdpAssociate::handle_client_packet(const uint8_t* data, size_t length) {
-    auto header = parse_udp_header(data, length);
-    if (!header.has_value() || header->port == 0 || header->host.size() > 255) return;
-
+void UdpAssociate::handle_parsed_packet(const std::string& host, uint16_t port,
+                                        const uint8_t* payload, size_t payload_length) {
     char key_buf[272];
-    std::memcpy(key_buf, header->host.data(), header->host.size());
-    int suffix_len = std::snprintf(key_buf + header->host.size(),
-                                   sizeof(key_buf) - header->host.size(), "|%u",
-                                   static_cast<unsigned>(header->port));
+    std::memcpy(key_buf, host.data(), host.size());
+    int suffix_len = std::snprintf(key_buf + host.size(), sizeof(key_buf) - host.size(), "|%u",
+                                   static_cast<unsigned>(port));
     if (suffix_len <= 0) return;
-    std::string_view key_sv(key_buf, header->host.size() + static_cast<size_t>(suffix_len));
+    std::string_view key_sv(key_buf, host.size() + static_cast<size_t>(suffix_len));
     auto state = state_;
 
     std::shared_ptr<UdpTargetStream> stream;
+    bool spawn_worker = false;
+    std::string key_for_worker;
     {
         std::lock_guard<std::mutex> lock(state->targets_mutex);
         if (state->stopping.load()) return;
         auto it = state->targets.find(key_sv);
-        if (it == state->targets.end()) {
-            if (state->targets.size() >= kMaxUdpTargets) return;
-            std::string key(key_sv);
+        if (it != state->targets.end() && it->second && !it->second->is_closed()) {
+            stream = it->second;
+        } else {
+            if (it != state->targets.end()) {
+                state->targets.erase(it);
+            }
+            if (state->targets.size() >= kMaxUdpTargets) {
+                for (auto prune = state->targets.begin(); prune != state->targets.end();) {
+                    if (!prune->second || prune->second->is_closed()) {
+                        prune = state->targets.erase(prune);
+                    } else {
+                        ++prune;
+                    }
+                }
+                if (state->targets.size() >= kMaxUdpTargets) return;
+            }
+            key_for_worker.assign(key_sv);
             stream = std::make_shared<UdpTargetStream>();
-            stream->set_reply([state, host = header->host, port = header->port](
-                                  const uint8_t* payload, size_t payload_length) {
+            stream->set_reply([state, host, port](const uint8_t* reply_payload,
+                                                  size_t reply_length) {
                 uint8_t hdr[kMaxUdpHeaderLen];
                 size_t hdr_len = format_udp_header(host, port, hdr);
                 if (hdr_len == 0) return;
-                std::lock_guard<std::mutex> lock(state->endpoint_mutex);
+                std::lock_guard<std::mutex> elock(state->endpoint_mutex);
                 if (state->stopping.load() || !state->has_client || state->relay_fd < 0) return;
-                (void)send_udp_datagram(state->relay_fd, hdr, hdr_len, payload, payload_length,
+                (void)send_udp_datagram(state->relay_fd, hdr, hdr_len, reply_payload, reply_length,
                                         reinterpret_cast<const sockaddr*>(&state->client),
                                         state->client_len);
             });
-            state->targets.emplace(key, stream);
-
-            Handoff flow{node_tag_, email_,
-                         Destination{header->host, header->port, Transport::Udp}, stream};
-            Outbound* outbound_ptr = &outbound_;
-            Stats* stats_ptr = &stats_;
-            std::thread([state, outbound_ptr, stats_ptr, flow = std::move(flow),
-                         key = std::move(key)]() mutable {
-                if (!state->stopping.load()) {
-                    std::vector<Rule> no_rules;
-                    outbound_ptr->dispatch(std::move(flow), no_rules, OutboundChoice::Default,
-                                           *stats_ptr, std::nullopt);
-                }
-                std::lock_guard<std::mutex> lock(state->targets_mutex);
-                auto erase_it = state->targets.find(key);
-                if (erase_it != state->targets.end()) state->targets.erase(erase_it);
-            }).detach();
-        } else {
-            stream = it->second;
+            state->targets.emplace(key_for_worker, stream);
+            spawn_worker = true;
         }
     }
 
-    stream->push(data + header->payload_offset, length - header->payload_offset);
+    if (spawn_worker) {
+        Handoff flow{node_tag_, email_, Destination{host, port, Transport::Udp}, stream};
+        Outbound* outbound_ptr = &outbound_;
+        Stats* stats_ptr = &stats_;
+        std::lock_guard<std::mutex> wlock(state->workers_mutex);
+        // Reap finished target workers before appending a new one.
+        for (auto wit = state->workers.begin(); wit != state->workers.end();) {
+            if ((*wit)->done.load(std::memory_order_acquire)) {
+                if ((*wit)->thread.joinable()) (*wit)->thread.join();
+                wit = state->workers.erase(wit);
+            } else {
+                ++wit;
+            }
+        }
+        if (state->stopping.load()) {
+            stream->close_input();
+            return;
+        }
+        auto entry = std::make_unique<State::WorkerEntry>();
+        auto* entry_ptr = entry.get();
+        entry->thread = std::thread([state, entry_ptr, outbound_ptr, stats_ptr,
+                                     flow = std::move(flow), key = std::move(key_for_worker),
+                                     stream]() mutable {
+            if (!state->stopping.load()) {
+                std::vector<Rule> no_rules;
+                outbound_ptr->dispatch(std::move(flow), no_rules, OutboundChoice::Default,
+                                       *stats_ptr, std::nullopt);
+            }
+            {
+                std::lock_guard<std::mutex> tlock(state->targets_mutex);
+                auto erase_it = state->targets.find(key);
+                if (erase_it != state->targets.end() && erase_it->second == stream) {
+                    state->targets.erase(erase_it);
+                }
+            }
+            entry_ptr->done.store(true, std::memory_order_release);
+        });
+        state->workers.push_back(std::move(entry));
+    }
+
+    (void)stream->push(payload, payload_length);
 }
 
 void UdpAssociate::receive_loop() {
     uint8_t buffer[65'535];
     while (!state_->stopping.load()) {
+        int rfd = -1;
+        {
+            std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+            rfd = state_->relay_fd;
+        }
+        if (rfd < 0) break;
+
+        pollfd pfd{rfd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            if (state_->stopping.load()) break;
+            continue;
+        }
+        if (pr == 0) continue;
+
         sockaddr_storage from{};
         socklen_t from_length = sizeof(from);
-        ssize_t n = ::recvfrom(state_->relay_fd, buffer, sizeof(buffer), 0,
+        ssize_t n = ::recvfrom(rfd, buffer, sizeof(buffer), 0,
                                reinterpret_cast<sockaddr*>(&from), &from_length);
         if (n <= 0) {
             if (state_->stopping.load()) break;
             continue;
         }
 
-        // First valid source becomes the association endpoint (RFC 1928):
-        // later packets from other addresses are dropped.
+        // RFC 1928 §7: verify packet comes from the same client IP as the TCP
+        // control connection before parsing or latching the client endpoint.
+        if (state_->has_control_peer && !same_ip(state_->control_peer, from)) {
+            continue;
+        }
+
+        // If already latched, drop packets from any other source address/port.
+        bool already_latched = false;
         {
+            std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+            if (state_->has_client) {
+                if (!same_sockaddr(state_->client, from)) continue;
+                already_latched = true;
+            }
+        }
+
+        // Parse & validate SOCKS5 UDP header BEFORE latching `state_->client` so
+        // stray/malformed packets cannot poison the association endpoint.
+        auto header = parse_udp_header(buffer, static_cast<size_t>(n));
+        if (!header.has_value() || header->port == 0 || header->host.size() > 255) {
+            continue;
+        }
+
+        if (!already_latched) {
             std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
             if (!state_->has_client) {
                 state_->client = from;
@@ -211,7 +345,8 @@ void UdpAssociate::receive_loop() {
             }
         }
 
-        handle_client_packet(buffer, static_cast<size_t>(n));
+        handle_parsed_packet(header->host, header->port, buffer + header->payload_offset,
+                             static_cast<size_t>(n) - header->payload_offset);
     }
 }
 
@@ -245,6 +380,20 @@ UdpAssociate::~UdpAssociate() {
         ::close(rfd);
     }
     if (reply_thread_.joinable()) reply_thread_.join();
+
+    // Join all per-target worker threads before returning so none outlive
+    // `&outbound_` / `&stats_` during `~SocksInbound()`.
+    std::list<std::unique_ptr<State::WorkerEntry>> to_join;
+    {
+        std::lock_guard<std::mutex> wlock(state_->workers_mutex);
+        to_join.swap(state_->workers);
+    }
+    for (auto& entry : to_join) {
+        if (entry && entry->thread.joinable()) {
+            entry->thread.join();
+        }
+    }
+
     if (control_fd_ >= 0) ::close(control_fd_);
 }
 
@@ -274,6 +423,15 @@ bool UdpAssociate::start(uint32_t client_ip) {
 }
 
 bool UdpAssociate::start(const std::string& bind_host) {
+    if (control_fd_ >= 0) {
+        sockaddr_storage peer{};
+        socklen_t peer_len = sizeof(peer);
+        if (::getpeername(control_fd_, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+            state_->control_peer = peer;
+            state_->has_control_peer = true;
+        }
+    }
+
     std::string clean = strip_brackets(bind_host);
     in_addr v4{};
     if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {

@@ -53,7 +53,8 @@ public:
 private:
     struct State;
     void receive_loop();
-    void handle_client_packet(const uint8_t* data, size_t length);
+    void handle_parsed_packet(const std::string& host, uint16_t port, const uint8_t* payload,
+                              size_t payload_length);
 
     int control_fd_;
     std::string email_;

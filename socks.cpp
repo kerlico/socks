@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/time.h>
@@ -80,6 +81,38 @@ public:
             write_reply(fd_, 3, zero_host, 0);
         }
         replied_.store(true, std::memory_order_release);
+    }
+
+    bool needs_connect_reply_before_sniff() const override { return true; }
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (fd_ < 0 || capacity == 0) return 0;
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            int rem_ms = 0;
+            if (timeout_ms > 0) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return -1;
+                rem_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (rem_ms <= 0) rem_ms = 1;
+            }
+            pollfd pfd{fd_, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, rem_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return 0;
+            }
+            if (pr == 0) return -1;
+            ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+                return 0;
+            }
+            return static_cast<int64_t>(n);
+        }
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -334,9 +367,11 @@ public:
           udp_fd_(udp_fd),
           relay_addr_(relay_addr),
           relay_len_(relay_len),
-          destination_(std::move(destination)) {}
+          destination_(std::move(destination)),
+          last_activity_sec_(now_steady_sec()) {}
 
     ~SocksUdpLandingStream() override {
+        closed_.store(true, std::memory_order_release);
         if (udp_fd_ >= 0) {
             ::shutdown(udp_fd_, SHUT_RDWR);
             ::close(udp_fd_);
@@ -347,22 +382,34 @@ public:
         }
     }
 
+    void close_write() override {
+        closed_.store(true, std::memory_order_release);
+    }
+
     size_t read(uint8_t* buffer, size_t capacity) override {
+        static constexpr int64_t kUdpIdleTimeoutSec = 300;
+        static constexpr int kPollSliceMs = 500;
         uint8_t raw[65'535];
         for (;;) {
+            if (closed_.load(std::memory_order_acquire)) return 0;
+            if (now_steady_sec() - last_activity_sec_.load(std::memory_order_relaxed) >=
+                kUdpIdleTimeoutSec) {
+                return 0;  // 300s idle UDP timeout
+            }
+
             pollfd pfds[2]{};
             pfds[0].fd = udp_fd_;
             pfds[0].events = POLLIN;
             pfds[1].fd = control_fd_;
             pfds[1].events = POLLIN;
 
-            int prc = ::poll(pfds, 2, 3000);
+            int prc = ::poll(pfds, 2, kPollSliceMs);
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 return 0;
             }
             if (prc == 0) {
-                return 0;  // idle UDP timeout
+                continue;
             }
             if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
                 uint8_t dummy = 0;
@@ -381,13 +428,14 @@ public:
                                    reinterpret_cast<sockaddr*>(&from), &from_len);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 throw OpenError(OpenError::Kind::Transport);
             }
             if (n == 0) continue;
 
             auto hdr = parse_udp_header(raw, static_cast<size_t>(n));
             if (!hdr.has_value()) continue;
+            last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
             size_t payload_len = static_cast<size_t>(n) - hdr->payload_offset;
             size_t copy_len = std::min(capacity, payload_len);
             if (copy_len > 0) {
@@ -407,15 +455,24 @@ public:
                               reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_) < 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
+        last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
         return length;
     }
 
 private:
+    static int64_t now_steady_sec() noexcept {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
     int control_fd_;
     int udp_fd_;
     sockaddr_storage relay_addr_;
     socklen_t relay_len_;
     Destination destination_;
+    std::atomic<bool> closed_{false};
+    std::atomic<int64_t> last_activity_sec_{0};
 };
 
 }  // namespace

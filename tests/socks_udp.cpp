@@ -2,6 +2,7 @@
 // UDP echo server through the relay; the echo comes back re-wrapped.
 
 #include "../socks.hpp"
+#include "../socks_wire.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
@@ -115,7 +116,49 @@ int main() {
     assert(relay_port != 0);
 
     // A UDP socket the client sends from; the relay learns the association
-    // endpoint from the first packet.
+    // endpoint from the first VALID packet from the control peer's IP.
+    sockaddr_in relay{};
+    relay.sin_family = AF_INET;
+    relay.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    relay.sin_port = htons(relay_port);
+
+    // Regression 1: malformed packets (and ATYP=0x03 with embedded NUL) sent from
+    // another socket MUST be dropped without latching the association endpoint.
+    {
+        const uint8_t nul_udp[] = {0, 0, 0, 3, 5, 'a', '\0', 'b', 'c', 'd', 0, 53, 'h', 'i'};
+        assert(!socks_wire::parse_udp_header(nul_udp, sizeof(nul_udp)).has_value());
+
+        int rogue = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in raddr{};
+        raddr.sin_family = AF_INET;
+        raddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        raddr.sin_port = 0;
+        ::bind(rogue, reinterpret_cast<sockaddr*>(&raddr), sizeof(raddr));
+        // Send a truncated/malformed packet + a NUL-domain packet from rogue port.
+        const uint8_t garbage[] = {0xFF, 0xFF, 0x01};
+        (void)::sendto(rogue, garbage, sizeof(garbage), 0,
+                       reinterpret_cast<sockaddr*>(&relay), sizeof(relay));
+        (void)::sendto(rogue, nul_udp, sizeof(nul_udp), 0,
+                       reinterpret_cast<sockaddr*>(&relay), sizeof(relay));
+
+        // If 127.0.0.2 is bindable (e.g. Linux), verify mismatched source IP is also rejected.
+        int wrong_ip = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in waddr{};
+        waddr.sin_family = AF_INET;
+        waddr.sin_addr.s_addr = htonl(0x7F000002u);  // 127.0.0.2 != 127.0.0.1
+        waddr.sin_port = 0;
+        if (::bind(wrong_ip, reinterpret_cast<sockaddr*>(&waddr), sizeof(waddr)) == 0) {
+            const uint8_t valid_from_wrong_ip[] = {0, 0, 0, 1, 127, 0, 0, 1,
+                                                   uint8_t(echo_port >> 8), uint8_t(echo_port),
+                                                   'b', 'a', 'd'};
+            (void)::sendto(wrong_ip, valid_from_wrong_ip, sizeof(valid_from_wrong_ip), 0,
+                           reinterpret_cast<sockaddr*>(&relay), sizeof(relay));
+        }
+        ::close(wrong_ip);
+        ::close(rogue);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
     int udp = ::socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in udp_addr{};
     udp_addr.sin_family = AF_INET;
@@ -129,10 +172,6 @@ int main() {
                                   uint8_t(echo_port >> 8), uint8_t(echo_port)};
     packet.insert(packet.end(), payload, payload + std::strlen(payload));
 
-    sockaddr_in relay{};
-    relay.sin_family = AF_INET;
-    relay.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    relay.sin_port = htons(relay_port);
     assert(::sendto(udp, packet.data(), packet.size(), 0,
                     reinterpret_cast<sockaddr*>(&relay), sizeof(relay)) ==
            static_cast<ssize_t>(packet.size()));
