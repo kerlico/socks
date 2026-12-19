@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../core/socket_tune.hpp"
+
 /// Internal RFC 1928 wire helpers shared by SOCKS5 inbound, UDP ASSOCIATE,
 /// and the SOCKS5 landing dialer.
 
@@ -28,14 +30,14 @@ inline int send_flags() {
 }
 
 inline void set_socket_nosigpipe(int fd, bool tcp) {
+    if (tcp) {
+        kerlico::tune_tcp_socket(fd);
+        return;
+    }
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    if (tcp) {
-        int nodelay = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    }
 }
 
 inline constexpr size_t kMaxEncodedAddressLen = 1 + 1 + 255 + 2;  // 259 bytes
