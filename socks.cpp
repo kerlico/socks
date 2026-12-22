@@ -1,5 +1,6 @@
 #include "socks.hpp"
 #include "socks_wire.hpp"
+#include "../core/socket_tune.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -136,6 +137,10 @@ public:
 
     void close_write() override {
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+    }
+
+    void abort() override {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
     int splice_read_fd() const override { return fd_; }
@@ -351,6 +356,10 @@ public:
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
+    void abort() override {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+    }
+
     int splice_read_fd() const override { return fd_; }
 
     int splice_write_fd() const override { return fd_; }
@@ -563,7 +572,7 @@ void SocksInbound::serve() {
             if (stopping_.load()) break;
             continue;
         }
-        set_socket_nosigpipe(fd, /*tcp=*/true);
+        tune_tcp_socket(fd);
         {
             std::lock_guard<std::mutex> lock(conn_mutex_);
             if (stopping_.load()) {
@@ -573,7 +582,7 @@ void SocksInbound::serve() {
             active_fds_.insert(fd);
             ++active_workers_;
         }
-        std::thread([this, fd]() {
+        spawn_detached_worker([this, fd]() {
             handle_connection(fd);
             {
                 std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -581,7 +590,7 @@ void SocksInbound::serve() {
                 --active_workers_;
             }
             conn_cv_.notify_all();
-        }).detach();
+        });
     }
 }
 
@@ -640,6 +649,9 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
 }
 
 void SocksInbound::handle_connection(int fd) {
+    // Enforce a 15s deadline on SOCKS5 authentication + request header so slow
+    // or abandoned connections never pin a worker thread indefinitely.
+    set_tcp_socket_timeouts(fd, 15'000, 15'000);
     std::string email;
     if (!authenticate(fd, email)) {
         untrack_fd(fd);
@@ -659,6 +671,8 @@ void SocksInbound::handle_connection(int fd) {
         ::close(fd);
         return;
     }
+    // Clear handshake receive timeout; Outbound enforces steady-state 300s idle reaping.
+    set_tcp_socket_timeouts(fd, 0, 300'000);
     const auto& [host, port] = *address;
     const auto [local_host, local_port] = local_socket_endpoint(fd);
     (void)local_port;
@@ -719,8 +733,31 @@ void SocksInbound::handle_associate(int fd, const Destination& source,
 
     write_reply(fd, 0, local_host, association.relay_port());
 
-    uint8_t byte;
-    while (::recv(fd, &byte, 1, 0) > 0) {
+    static constexpr int64_t kAssociateIdleSec = 300;
+    int64_t last_ctrl_sec = association.last_activity_steady_sec();
+    for (;;) {
+        if (stopping_.load(std::memory_order_relaxed)) break;
+        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+        const int64_t latest =
+            std::max(last_ctrl_sec, association.last_activity_steady_sec());
+        if (now_sec - latest >= kAssociateIdleSec) break;
+
+        pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 1000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        uint8_t byte = 0;
+        ssize_t n = ::recv(fd, &byte, 1, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        last_ctrl_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
     }
     untrack_fd(fd);
 }

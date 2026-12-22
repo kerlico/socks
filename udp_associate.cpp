@@ -32,6 +32,12 @@ constexpr size_t kMaxTargetQueuePackets = 256;
 constexpr size_t kMaxUdpTargets = 1024;
 constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(300);
 
+int64_t steady_now_sec() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 bool extract_ip_addr(const sockaddr_storage& ss, bool& is_v4, uint32_t& v4, in6_addr& v6) {
     if (ss.ss_family == AF_INET) {
         is_v4 = true;
@@ -173,6 +179,7 @@ struct UdpAssociate::State {
 
     int relay_fd{-1};
     std::atomic<bool> stopping{false};
+    std::atomic<int64_t> last_activity_sec{steady_now_sec()};
 
     sockaddr_storage control_peer{};
     bool has_control_peer{false};
@@ -231,9 +238,11 @@ void UdpAssociate::handle_parsed_packet(const std::string& host, uint16_t port,
                 if (hdr_len == 0) return;
                 std::lock_guard<std::mutex> elock(state->endpoint_mutex);
                 if (state->stopping.load() || !state->has_client || state->relay_fd < 0) return;
-                (void)send_udp_datagram(state->relay_fd, hdr, hdr_len, reply_payload, reply_length,
-                                        reinterpret_cast<const sockaddr*>(&state->client),
-                                        state->client_len);
+                if (send_udp_datagram(state->relay_fd, hdr, hdr_len, reply_payload, reply_length,
+                                      reinterpret_cast<const sockaddr*>(&state->client),
+                                      state->client_len) >= 0) {
+                    state->last_activity_sec.store(steady_now_sec(), std::memory_order_relaxed);
+                }
             });
             state->targets.emplace(key_for_worker, stream);
             spawn_worker = true;
@@ -345,6 +354,7 @@ void UdpAssociate::receive_loop() {
             }
         }
 
+        state_->last_activity_sec.store(steady_now_sec(), std::memory_order_relaxed);
         handle_parsed_packet(header->host, header->port, buffer + header->payload_offset,
                              static_cast<size_t>(n) - header->payload_offset);
     }
@@ -395,6 +405,10 @@ UdpAssociate::~UdpAssociate() {
     }
 
     if (control_fd_ >= 0) ::close(control_fd_);
+}
+
+int64_t UdpAssociate::last_activity_steady_sec() const noexcept {
+    return state_ ? state_->last_activity_sec.load(std::memory_order_relaxed) : 0;
 }
 
 uint16_t UdpAssociate::relay_port() const {

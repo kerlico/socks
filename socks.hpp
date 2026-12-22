@@ -49,6 +49,8 @@ public:
 
     // The relay port reported to the client in the SOCKS reply.
     uint16_t relay_port() const;
+    // Steady-clock seconds of the most recent valid UDP rx/tx packet on this association.
+    int64_t last_activity_steady_sec() const noexcept;
 
 private:
     struct State;
