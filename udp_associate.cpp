@@ -293,15 +293,14 @@ void UdpAssociate::handle_parsed_packet(const std::string& host, uint16_t port,
 }
 
 void UdpAssociate::receive_loop() {
+    int rfd;
+    {
+        std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
+        rfd = state_->relay_fd;
+    }
+    if (rfd < 0) return;
     uint8_t buffer[65'535];
     while (!state_->stopping.load()) {
-        int rfd = -1;
-        {
-            std::lock_guard<std::mutex> lock(state_->endpoint_mutex);
-            rfd = state_->relay_fd;
-        }
-        if (rfd < 0) break;
-
         pollfd pfd{rfd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 200);
         if (pr < 0) {
@@ -310,6 +309,7 @@ void UdpAssociate::receive_loop() {
             continue;
         }
         if (pr == 0) continue;
+        if (state_->stopping.load()) break;
 
         sockaddr_storage from{};
         socklen_t from_length = sizeof(from);
@@ -385,11 +385,11 @@ UdpAssociate::~UdpAssociate() {
         rfd = state_->relay_fd;
         state_->relay_fd = -1;
     }
-    if (rfd >= 0) {
-        ::shutdown(rfd, SHUT_RDWR);
-        ::close(rfd);
-    }
+    // A receiver returning from poll may still use rfd. Keep the descriptor
+    // reserved until it exits so it cannot consume a new socket's datagram.
+    if (rfd >= 0) ::shutdown(rfd, SHUT_RDWR);
     if (reply_thread_.joinable()) reply_thread_.join();
+    if (rfd >= 0) ::close(rfd);
 
     // Join all per-target worker threads before returning so none outlive
     // `&outbound_` / `&stats_` during `~SocksInbound()`.
