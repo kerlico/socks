@@ -1,4 +1,4 @@
-#include "../socks.hpp"
+#include "socks.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

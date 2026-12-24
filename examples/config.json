@@ -1,0 +1,19 @@
+{
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "0.0.0.0",
+      "port": 1080,
+      "settings": { "auth": "noauth" }
+    },
+    {
+      "tag": "socks-auth",
+      "protocol": "socks",
+      "listen": "0.0.0.0",
+      "port": 1081,
+      "settings": { "auth": "password" },
+      "users": [{ "email": "alice", "user": "alice", "pass": "REPLACE_ME" }]
+    }
+  ]
+}

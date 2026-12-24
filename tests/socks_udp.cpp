@@ -1,8 +1,8 @@
 // SOCKS5 UDP ASSOCIATE end to end: the client sends a wrapped datagram to a
 // UDP echo server through the relay; the echo comes back re-wrapped.
 
-#include "../socks.hpp"
-#include "../socks_wire.hpp"
+#include "socks.hpp"
+#include "socks_wire.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

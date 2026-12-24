@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/socket_tune.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 /// Internal RFC 1928 wire helpers shared by SOCKS5 inbound, UDP ASSOCIATE,
 /// and the SOCKS5 landing dialer.

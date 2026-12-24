@@ -1,7 +1,7 @@
 // Password-authenticated SOCKS5 CONNECT end to end: wrong credentials are
 // refused, correct credentials reach the echo target through the outbound.
 
-#include "../socks.hpp"
+#include "socks.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

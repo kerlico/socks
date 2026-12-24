@@ -4,9 +4,9 @@
 /// no-auth or username/password auth, CONNECT and UDP ASSOCIATE over IPv4/IPv6.
 /// The inbound node authenticates and hands each flow to the outbound module.
 
-#include "../core/domain.hpp"
-#include "../dns/dns.hpp"
-#include "../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 
 #include <atomic>
 #include <condition_variable>

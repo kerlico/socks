@@ -3,7 +3,7 @@
 // - UDP ASSOCIATE (IPv4, IPv6, and 0.0.0.0 unspecified relay address rewrite)
 // - Multi-landing failover on dead port and wrong credentials via Outbound.
 
-#include "../socks.hpp"
+#include "socks.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

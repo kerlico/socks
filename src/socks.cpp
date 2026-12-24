@@ -1,6 +1,6 @@
 #include "socks.hpp"
 #include "socks_wire.hpp"
-#include "../core/socket_tune.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
