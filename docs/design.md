@@ -184,8 +184,47 @@ Landing `settings`:
 
 ## 10. Performance
 
-On macOS loopback, one 200 Mbit/s stream of 1400-byte UDP payloads sent 17,857
-packets in 1 s after warmup. A process-wide scalar C++ allocation counter measured
-17,862 uplink allocations at revision `550f242` and zero with native adoption.
-Both runs delivered every packet in order. See the [optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)
-for the shared relay and benchmark methodology.
+A macOS IPv4 loopback comparison used baseline `550f242` and candidate `ca2aeeb`
+with the same Release SDK `da1411f`. A separate driver paced one flow for 10 s
+per direction and rate. Each pair alternated revision order. UDP used 1400-byte
+payloads after a one-byte round trip to warm the target. TCP used 65536-byte
+writes. CPU is proxy user plus system time as a percentage of one core, measured
+with `getrusage`. Each pair below lists baseline then candidate.
+
+| UDP direction | Limit (Mbit/s) | Received (Mbit/s) | CPU (%) | Missing packets |
+|---|---:|---:|---:|---:|
+| Up | 100 | 100.00 / 100.00 | 10.45 / 5.99 | 0 / 0 |
+| Up | 200 | 199.96 / 200.00 | 22.34 / 10.71 | 32 / 0 |
+| Up | 500 | 499.77 / 499.08 | 45.42 / 25.13 | 202 / 824 |
+| Up | 1000 | 999.63 / 994.68 | 91.00 / 49.87 | 334 / 4749 |
+| Down | 100 | 100.00 / 100.00 | 6.99 / 7.22 | 0 / 0 |
+| Down | 200 | 200.00 / 200.00 | 12.19 / 10.13 | 0 / 0 |
+| Down | 500 | 500.00 / 497.99 | 31.52 / 28.39 | 0 / 1798 |
+| Down | 1000 | 990.93 / 998.83 | 65.35 / 53.88 | 8101 / 1042 |
+
+UDP uplink CPU fell by 43–52%. Peak UDP RSS was 1.77–2.12 MiB for the baseline
+and 1.72–1.73 MiB for the candidate. No UDP sequence number repeated or went
+backwards. TCP delivered every byte at each limit. TCP CPU varied in both
+directions across rates. The handshake removed one `getsockname` per connection.
+The steady-state TCP relay remains in the SDK.
+
+**Loss checks.** A second 10 s run reversed the order at 500 and 1000 Mbit/s.
+At 500 Mbit/s the uplink again missed more packets on the candidate (337 / 1862).
+At 1000 Mbit/s the uplink missed 149 / 0. Downlink misses were 781 / 0 and
+1493 / 35 respectively. Results varied between runs.
+
+A separate 10 s probe at 500 Mbit/s counted datagrams returned by `recvfrom`,
+successful kernel send submissions and packets received at the sink. Under
+regular pacing the baseline delivered all 446429 packets. The candidate missed
+54 before `recvfrom` and delivered all 446375 returned packets. With 180 packets
+every 4.032 ms, the baseline missed 175 before `recvfrom` and 668 between receive
+and submission. The candidate missed 808 before `recvfrom` and delivered all
+445592 returned packets. These counts locate the gap without identifying its
+kernel cause. Both revisions kept their default proxy socket buffers.
+
+An earlier 1 s development build before the startup rollback changes used a
+process-wide scalar C++ allocation counter. At 200 Mbit/s after warmup it
+measured 17862 baseline allocations and zero candidate allocations for 17857
+uplink packets. The 10 s comparison excluded this instrumentation. See the
+[optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)
+for the shared relay and measurement methodology.
