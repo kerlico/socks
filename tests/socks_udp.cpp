@@ -18,48 +18,43 @@ using namespace kerlico;
 
 namespace {
 
-uint16_t free_port() {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    sockaddr_in bound{};
-    socklen_t length = sizeof(bound);
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length);
-    uint16_t port = ntohs(bound.sin_port);
-    ::close(fd);
-    return port;
-}
-
-uint16_t start_udp_echo() {
-    uint16_t port = free_port();
-    std::thread([port]() {
-        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+// Bind synchronously and join on exit, including after a zero-byte datagram.
+class Echo {
+public:
+    Echo() {
+        assert(fd_ >= 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-            ::close(fd);
-            return;
-        }
-        for (;;) {
-            uint8_t buffer[2048];
-            sockaddr_in from{};
-            socklen_t from_length = sizeof(from);
-            ssize_t n = ::recvfrom(fd, buffer, sizeof(buffer), 0,
-                                   reinterpret_cast<sockaddr*>(&from), &from_length);
-            if (n <= 0) break;
-            ::sendto(fd, buffer, n, 0, reinterpret_cast<sockaddr*>(&from), from_length);
-        }
-        ::close(fd);
-    }).detach();
-    return port;
-}
+        socklen_t length = sizeof(addr);
+        assert(::bind(fd_, reinterpret_cast<sockaddr*>(&addr), length) == 0);
+        assert(::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &length) == 0);
+        port = ntohs(addr.sin_port);
+        assert(stop_.open());
+        thread_ = std::thread([this] {
+            while (stop_.wait_readable(fd_) == 1) {
+                uint8_t buffer[2048];
+                sockaddr_in from{};
+                socklen_t length = sizeof(from);
+                ssize_t n = ::recvfrom(fd_, buffer, sizeof(buffer), MSG_DONTWAIT,
+                                       reinterpret_cast<sockaddr*>(&from), &length);
+                if (n >= 0) {
+                    ::sendto(fd_, buffer, n, 0, reinterpret_cast<sockaddr*>(&from), length);
+                }
+            }
+        });
+    }
+    ~Echo() {
+        stop_.signal();
+        thread_.join();
+        ::close(fd_);
+    }
+    uint16_t port{};
+private:
+    int fd_{::socket(AF_INET, SOCK_DGRAM, 0)};
+    StopPipe stop_;
+    std::thread thread_;
+};
 
 bool send_all(int fd, const uint8_t* data, size_t length) {
     size_t done = 0;
@@ -84,14 +79,14 @@ bool recv_exact(int fd, uint8_t* buffer, size_t length) {
 }  // namespace
 
 int main() {
-    uint16_t echo_port = start_udp_echo();
-    uint16_t socks_port = free_port();
+    Echo first, other;
+    uint16_t echo_port = first.port;
 
     Stats stats;
     Outbound outbound;
     SocksInbound socks("udp-node", outbound, stats, false);
-    assert(socks.listen("127.0.0.1", socks_port));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    assert(socks.listen("127.0.0.1", 0));
+    uint16_t socks_port = socks.bound_port();
 
     // SOCKS handshake + UDP ASSOCIATE.
     int control = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -200,6 +195,72 @@ int main() {
                    reinterpret_cast<sockaddr*>(&from), &from_length);
     assert(n == static_cast<ssize_t>(packet.size()));
     assert(std::memcmp(buffer, packet.data(), n) == 0);
+
+    // Recheck every length boundary without reading past the received bytes.
+    for (std::string host : {std::string("127.0.0.1"), std::string("::1"), std::string(255, 'a')}) {
+        auto wrapped = socks_wire::wrap_udp_header(host, echo_port, nullptr, 0);
+        assert(wrapped);
+        for (size_t len = 0; len < wrapped->size(); ++len) {
+            assert(!socks_wire::parse_udp_header(wrapped->data(), len));
+        }
+        auto decoded = socks_wire::parse_udp_header(wrapped->data(), wrapped->size());
+        assert(decoded && decoded->host == host && decoded->payload_offset == wrapped->size());
+        for (size_t field : {0, 1, 2, 3}) {
+            auto bad = *wrapped;
+            bad[field] = 0xff;
+            assert(!socks_wire::parse_udp_header(bad.data(), bad.size()));
+        }
+    }
+
+    // Neither another source port nor invalid frames can use a warm target.
+    int rogue = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rogue >= 0);
+    auto send_packet = [&](int fd, const std::vector<uint8_t>& data) {
+        assert(::sendto(fd, data.data(), data.size(), 0,
+                        reinterpret_cast<sockaddr*>(&relay), sizeof(relay)) == ssize_t(data.size()));
+    };
+    send_packet(rogue, packet);
+    auto invalid = packet;
+    invalid[2] = 1;
+    send_packet(udp, invalid);
+    ::close(rogue);
+
+    // A burst arriving while the second target dials must drain in FIFO order.
+    // Alternate targets afterwards, including empty and near-MTU datagrams.
+    auto second_port = other.port;
+    uint64_t bytes = std::strlen(payload) + std::strlen(second);
+    std::vector<std::vector<uint8_t>> burst;
+    for (uint8_t id = 0; id < 16; ++id) {
+        burst.push_back(*socks_wire::wrap_udp_header("127.0.0.1", second_port, &id, 1));
+        send_packet(udp, burst.back());
+        ++bytes;
+    }
+    auto expect = [&](const std::vector<uint8_t>& data) {
+        uint8_t result[2048];
+        assert(::recv(udp, result, sizeof(result), 0) == ssize_t(data.size()));
+        assert(std::memcmp(result, data.data(), data.size()) == 0);
+    };
+    for (const auto& data : burst) expect(data);
+    for (size_t length : {0, 1, 1400, 1450, 0, 17}) {
+        for (auto port : {echo_port, second_port}) {
+            std::vector<uint8_t> data(length, uint8_t(length));
+            auto wrapped = socks_wire::wrap_udp_header("127.0.0.1", port, data.data(), length);
+            assert(wrapped);
+            send_packet(udp, *wrapped);
+            expect(*wrapped);
+            bytes += length;
+        }
+    }
+    // Successful sends count application payload only, once in each direction.
+    for (const auto* direction : {"uplink", "downlink"}) {
+        for (const auto* prefix : {"user>>>socks", "inbound>>>udp-node", "outbound>>>native-v4"}) {
+            auto name = std::string(prefix) + ">>>traffic>>>" + direction;
+            for (int i = 0; i < 100 && stats.get(name) < bytes; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            assert(stats.get(name) == bytes);
+        }
+    }
 
     ::close(udp);
     ::close(control);

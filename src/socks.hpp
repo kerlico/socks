@@ -5,6 +5,7 @@
 /// The inbound node authenticates and hands each flow to the outbound module.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -27,6 +28,13 @@
 
 namespace kerlico {
 
+// The shutdown test builds its own copy of the worker launch sites.
+#ifdef KERLICO_SOCKS_TEST_STARTUP
+void socks_before_thread_start();
+#else
+inline void socks_before_thread_start() noexcept {}
+#endif
+
 struct SocksAccount {
     std::string email;
     std::string user;
@@ -34,7 +42,7 @@ struct SocksAccount {
 };
 
 /// A UDP relay association: the control TCP connection and a bound UDP relay
-/// socket. Each client datagram is unwrapped and queued on a per-target flow;
+/// socket. Each client datagram is unwrapped and sent on a per-target flow;
 /// replies are re-wrapped to the association endpoint (RFC 1928 §7).
 class UdpAssociate {
 public:
@@ -54,17 +62,15 @@ public:
 
 private:
     struct State;
+    bool start_receiver(int fd);
     void receive_loop();
-    void handle_parsed_packet(const std::string& host, uint16_t port, const uint8_t* payload,
-                              size_t payload_length);
-
     int control_fd_;
     std::string email_;
     std::string node_tag_;
     Outbound& outbound_;
     Stats& stats_;
-    std::shared_ptr<State> state_;
-    std::thread reply_thread_;
+    std::unique_ptr<State> state_;
+    std::thread receiver_;
 };
 
 class SocksInbound {
@@ -82,14 +88,16 @@ private:
     void serve();
     void handle_connection(int fd);
     bool authenticate(int fd, std::string& email);
-    void handle_connect(int fd, const Destination& destination, const std::string& email);
-    void handle_associate(int fd, const Destination& source, const std::string& email);
+    void handle_connect(int fd, const Destination& destination, const std::string& email,
+                        const std::string& local_host);
+    void handle_associate(int fd, const std::string& email, const std::string& local_host);
     void untrack_fd(int fd);
 
     std::string tag_;
     Outbound& outbound_;
     Stats& stats_;
     bool require_password_;
+    StopPipe stop_;
     int listen_fd_{-1};
     std::thread accept_thread_;
     std::atomic<bool> stopping_{false};

@@ -356,6 +356,37 @@ int main() {
         }
     }
 
+    // Restore the fake destination for routing while preserving its client-side
+    // reply header. Only the upstream SOCKS node can resolve the real domain.
+    {
+        DnsConfig config;
+        config.fakedns = true;
+        auto dns = std::make_shared<DnsResolver>(config);
+        auto fake = dns->fake_pool().allocate_v4("echo.socks.test");
+        Stats stats;
+        Outbound local;
+        local.set_dns(dns);
+        local.set_bypass_private_ip(false);
+        local.add_landing_endpoint(
+            {"upstream", make_socks_landing({"127.0.0.1", socks_port, "alice", "s3cr3t", nullptr})});
+        NodeRoute route;
+        route.rules = {Rule{{"full:echo.socks.test"}, OutboundChoice::Landing, "upstream"}};
+        local.set_node_route("udp-entry", route);
+        {
+            SocksInbound entry("udp-entry", local, stats);
+            assert(entry.listen("127.0.0.1", 0));
+            auto dial = make_socks_landing({"127.0.0.1", entry.bound_port(), "", "", nullptr});
+            auto stream = dial(Destination{fake, udp_echo, Transport::Udp});
+            for (uint8_t id = 1; id <= 3; ++id) {
+                assert(stream->write(&id, 1) == 1);
+                uint8_t received[4];
+                assert(stream->read(received, sizeof(received)) == 1 && received[0] == id);
+            }
+        }
+        assert(stats.get("outbound>>>landing>>>endpoint>>>upstream>>>traffic>>>uplink") == 3);
+        assert(stats.get("outbound>>>landing>>>endpoint>>>upstream>>>traffic>>>downlink") == 3);
+    }
+
     // 4. UDP ASSOCIATE reply with 0.0.0.0 relay IP is rewritten to server's IP.
     {
         uint16_t mock_port = start_zero_bind_udp_socks_mock();

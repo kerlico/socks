@@ -493,12 +493,9 @@ SocksInbound::SocksInbound(std::string tag, Outbound& outbound, Stats& stats,
 
 SocksInbound::~SocksInbound() {
     stopping_.store(true);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
+    stop_.signal();
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
 
     std::unique_lock<std::mutex> lock(conn_mutex_);
     for (int fd : active_fds_) {
@@ -513,6 +510,7 @@ void SocksInbound::untrack_fd(int fd) {
 }
 
 bool SocksInbound::listen(const std::string& address, uint16_t port) {
+    if (listen_fd_ >= 0) return false;
     std::string clean_addr = strip_brackets(address);
     sockaddr_storage ss{};
     socklen_t ss_len = 0;
@@ -532,12 +530,20 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
         }
     }
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-        ::listen(fd, 64) < 0) {
+        ::listen(fd, 64) < 0 || !prepare_listener(fd) || !stop_.open()) {
         ::close(fd);
         return false;
     }
     listen_fd_ = fd;
-    accept_thread_ = std::thread([this]() { serve(); });
+    try {
+        socks_before_thread_start();
+        accept_thread_ = std::thread([this]() { serve(); });
+    } catch (...) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        stop_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -567,30 +573,30 @@ bool SocksInbound::remove_user(const std::string& email) {
 
 void SocksInbound::serve() {
     while (!stopping_.load()) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_.load()) break;
-            continue;
-        }
+        int fd = accept_client(listen_fd_, stop_);
+        if (fd < 0) break;
         tune_tcp_socket(fd);
-        {
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            if (stopping_.load()) {
-                ::close(fd);
-                break;
-            }
-            active_fds_.insert(fd);
-            ++active_workers_;
+        std::lock_guard lock(conn_mutex_);
+        if (stopping_.load()) {
+            ::close(fd);
+            break;
         }
-        spawn_detached_worker([this, fd]() {
-            handle_connection(fd);
-            {
-                std::lock_guard<std::mutex> lock(conn_mutex_);
-                active_fds_.erase(fd);
-                --active_workers_;
-            }
-            conn_cv_.notify_all();
-        });
+        try {
+            active_fds_.insert(fd);
+            socks_before_thread_start();
+            spawn_detached_worker([this, fd]() {
+                handle_connection(fd);
+                // The owner untracked the fd before close. Its number may now
+                // refer to another connection. Notify under the lifetime lock.
+                std::lock_guard done(conn_mutex_);
+                if (--active_workers_ == 0) conn_cv_.notify_all();
+            });
+            // Completion must take conn_mutex_ before decrementing this count.
+            ++active_workers_;
+        } catch (...) {
+            active_fds_.erase(fd);
+            ::close(fd);
+        }
     }
 }
 
@@ -687,10 +693,10 @@ void SocksInbound::handle_connection(int fd) {
                 ::close(fd);
                 return;
             }
-            handle_connect(fd, Destination{host, port, Transport::Tcp}, email);
+            handle_connect(fd, Destination{host, port, Transport::Tcp}, email, local_host);
             return;
         case 3:  // UDP ASSOCIATE
-            handle_associate(fd, Destination{host, port, Transport::Udp}, email);
+            handle_associate(fd, email, local_host);
             return;
         default:
             write_reply(fd, 7, zero_host, 0);
@@ -701,9 +707,7 @@ void SocksInbound::handle_connection(int fd) {
 }
 
 void SocksInbound::handle_connect(int fd, const Destination& destination,
-                                  const std::string& email) {
-    const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
+                                  const std::string& email, const std::string& local_host) {
     auto stream = std::make_shared<SocksTcpStream>(fd);
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
@@ -713,14 +717,8 @@ void SocksInbound::handle_connect(int fd, const Destination& destination,
     untrack_fd(fd);
 }
 
-void SocksInbound::handle_associate(int fd, const Destination& source,
-                                    const std::string& email) {
-    // RFC 1928 UDP ASSOCIATE: reply with the relay endpoint on the same
-    // local address family the client reached us on, then keep the control
-    // connection open while the association lives.
-    (void)source;
-    const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
+void SocksInbound::handle_associate(int fd, const std::string& email,
+                                    const std::string& local_host) {
     const std::string zero_host =
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
