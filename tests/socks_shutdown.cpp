@@ -5,8 +5,17 @@
 #include <cassert>
 #include <cstdio>
 #include <fcntl.h>
+#include <system_error>
 
 using namespace kerlico;
+
+static std::atomic<bool> fail_next{false};
+
+void kerlico::socks_before_thread_start() {
+    if (fail_next.exchange(false)) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+}
 
 namespace {
 int fd_count() {
@@ -25,6 +34,66 @@ int connect_client(uint16_t port) {
     assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
     set_tcp_socket_timeouts(fd, 3000, 3000);
     return fd;
+}
+
+// Faults are injected immediately before thread construction. Reuse the same
+// listener, association and target so stale registration breaks the retry.
+void failed_starts(Outbound& outbound, Stats& stats) {
+    const int before = fd_count();
+    {
+        SocksInbound inbound("retry", outbound, stats);
+        fail_next = true;
+        assert(!inbound.listen("127.0.0.1", 0));
+        assert(!fail_next && !inbound.bound_port() && fd_count() == before);
+        assert(inbound.listen("127.0.0.1", 0));
+        fail_next = true;
+        int client = connect_client(inbound.bound_port());
+        uint8_t byte;
+        assert(::recv(client, &byte, 1, 0) == 0 && !fail_next);
+        ::close(client);
+        client = connect_client(inbound.bound_port());
+        const uint8_t hello[] = {5, 1, 0};
+        uint8_t method[2];
+        assert(socks_wire::write_all(client, hello, sizeof(hello)));
+        assert(socks_wire::read_exact(client, method, sizeof(method)));
+        assert(method[0] == 5 && method[1] == 0);
+        ::close(client);
+    }
+    assert(fd_count() == before);
+    {
+        UdpAssociate relay(-1, "test", outbound, stats, "retry");
+        fail_next = true;
+        assert(!relay.start("127.0.0.1"));
+        assert(!fail_next && !relay.relay_port() && fd_count() == before);
+        assert(relay.start("127.0.0.1"));
+        int target = ::socket(AF_INET, SOCK_DGRAM, 0);
+        int sender = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(target >= 0 && sender >= 0);
+        set_tcp_socket_timeouts(target, 3000, 3000);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(addr);
+        assert(::bind(target, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+        assert(::getsockname(target, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        uint8_t id = 1;
+        auto pkt = socks_wire::wrap_udp_header("127.0.0.1", ntohs(addr.sin_port), &id, 1);
+        assert(pkt);
+        addr.sin_port = htons(relay.relay_port());
+        fail_next = true;
+        for (uint8_t seq : {1, 2, 3}) {
+            pkt->back() = seq;
+            assert(::sendto(sender, pkt->data(), pkt->size(), 0,
+                            reinterpret_cast<sockaddr*>(&addr), len) == ssize_t(pkt->size()));
+        }
+        for (uint8_t seq : {2, 3}) {
+            assert(::recv(target, &id, 1, 0) == 1 && id == seq);
+        }
+        assert(!fail_next);
+        ::close(sender);
+        ::close(target);
+    }
+    assert(fd_count() == before);
 }
 
 // Keep native UDP targets active while the node stops. A completed round must
@@ -74,6 +143,7 @@ int main() {
     Outbound outbound;
     const int before = fd_count();
     for (int round = 0; round < 10; ++round) {
+        failed_starts(outbound, stats);
         std::vector<int> pending;
         {
             SocksInbound inbound("shutdown", outbound, stats);

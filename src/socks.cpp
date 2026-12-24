@@ -535,7 +535,15 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
         return false;
     }
     listen_fd_ = fd;
-    accept_thread_ = std::thread([this]() { serve(); });
+    try {
+        socks_before_thread_start();
+        accept_thread_ = std::thread([this]() { serve(); });
+    } catch (...) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        stop_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -568,23 +576,27 @@ void SocksInbound::serve() {
         int fd = accept_client(listen_fd_, stop_);
         if (fd < 0) break;
         tune_tcp_socket(fd);
-        {
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            if (stopping_.load()) {
-                ::close(fd);
-                break;
-            }
-            active_fds_.insert(fd);
-            ++active_workers_;
+        std::lock_guard lock(conn_mutex_);
+        if (stopping_.load()) {
+            ::close(fd);
+            break;
         }
-        spawn_detached_worker([this, fd]() {
-            handle_connection(fd);
-            // The owner already untracked the fd before closing it. The number
-            // may now represent a new connection. Notify before releasing the
-            // last reference to the inbound protected by conn_mutex_.
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            if (--active_workers_ == 0) conn_cv_.notify_all();
-        });
+        try {
+            active_fds_.insert(fd);
+            socks_before_thread_start();
+            spawn_detached_worker([this, fd]() {
+                handle_connection(fd);
+                // The owner untracked the fd before close. Its number may now
+                // refer to another connection. Notify under the lifetime lock.
+                std::lock_guard done(conn_mutex_);
+                if (--active_workers_ == 0) conn_cv_.notify_all();
+            });
+            // Completion must take conn_mutex_ before decrementing this count.
+            ++active_workers_;
+        } catch (...) {
+            active_fds_.erase(fd);
+            ::close(fd);
+        }
     }
 }
 

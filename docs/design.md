@@ -83,7 +83,11 @@ The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`.
 Shutdown signals the pipe and joins the accept thread before closing the listener.
 It shuts down active client sockets and waits for all connection workers. Each
 worker untracks its socket before close, so descriptor reuse cannot remove a newer
-connection from the active set.
+connection from the active set. A failed acceptor or UDP receiver launch releases
+its listener or relay socket so startup can be retried. If a connection worker
+cannot start, the acceptor removes and closes that client without incrementing
+the worker count. A failed target launch removes its index entry before releasing
+the worker. The next datagram can retry the same destination.
 
 The request handler looks up the local endpoint once. CONNECT reuses that
 address for the reply and UDP ASSOCIATE binds the relay to it.
@@ -133,7 +137,10 @@ allowing direct sends from the receive buffer. The dispatch worker reads replies
 on the connected socket and counts payload bytes using the SDK handles. An empty
 native datagram is valid in either direction. Native sends use `MSG_DONTWAIT`
 so a congested target can drop a packet without stalling other targets.
-Landings retain the SDK stream relay and its zero-length EOF convention.
+The native counters include only successfully sent payloads. The SDK stream
+relay for landings and fallback counts consumed bytes, including UDP replies
+dropped during local delivery. A short write would abort the pinned session.
+The stream relay treats a zero-length read as EOF.
 
 Receive timeouts allow idle checks without polling before each datagram. If
 `SO_RCVTIMEO` is unavailable the receiver uses `poll` with `MSG_DONTWAIT` and
@@ -171,7 +178,7 @@ Landing `settings`:
 |---|---|
 | `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
 | `socks_auth` | password auth: wrong credentials refused, correct credentials relay |
-| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active UDP associations, with descriptor counts after each round |
+| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
 | `socks_udp` | Source checks, truncation, malformed headers, burst ordering, empty datagrams, alternating targets and byte counts |
 | `socks_landing` | landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite), multi-landing failover, FakeDNS routing through a UDP landing |
 

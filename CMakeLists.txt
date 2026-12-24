@@ -22,7 +22,11 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
-  foreach(t socks_connect socks_auth socks_udp socks_landing socks_shutdown)
+  foreach(t socks_connect socks_auth socks_udp socks_landing)
     kerlico_add_test(${t} SOURCES tests/${t}.cpp LIBS kerlico-socks)
   endforeach()
+  kerlico_add_test(socks_shutdown SOURCES tests/socks_shutdown.cpp src/socks.cpp
+                   src/udp_associate.cpp LIBS kerlico-module)
+  target_include_directories(socks_shutdown PRIVATE src)
+  target_compile_definitions(socks_shutdown PRIVATE KERLICO_SOCKS_TEST_STARTUP)
 endif()

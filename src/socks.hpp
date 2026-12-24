@@ -28,6 +28,13 @@
 
 namespace kerlico {
 
+// The shutdown test builds its own copy of the worker launch sites.
+#ifdef KERLICO_SOCKS_TEST_STARTUP
+void socks_before_thread_start();
+#else
+inline void socks_before_thread_start() noexcept {}
+#endif
+
 struct SocksAccount {
     std::string email;
     std::string user;
@@ -55,6 +62,7 @@ public:
 
 private:
     struct State;
+    bool start_receiver(int fd);
     void receive_loop();
     int control_fd_;
     std::string email_;

@@ -123,6 +123,8 @@ public:
             std::lock_guard lock(mutex_);
             last_active_ = std::chrono::steady_clock::now();
         }
+        // The stream relay treats a short write as terminal. Consume a dropped
+        // UDP reply without tearing down the landing and its pinned route.
         return length;
     }
 
@@ -340,15 +342,24 @@ void UdpAssociate::receive_loop() {
         Handoff flow{node_tag_, email_, Destination{header->host, header->port, Transport::Udp}, stream};
         auto& worker = s.workers.emplace_back();
         worker.stream = stream;
-        s.recent = stream.get();
-        s.targets.try_emplace(stream->key(), s.recent);
-        worker.thread = CompactThread([this, &worker, flow = std::move(flow)]() mutable {
-            if (!state_->stopping) {
-                outbound_.dispatch(std::move(flow), {}, OutboundChoice::Default, stats_, std::nullopt);
-            }
-            worker.stream->abort();
-            worker.done.store(true, std::memory_order_release);
-        });
+        try {
+            s.targets.try_emplace(stream->key(), stream.get());
+            socks_before_thread_start();
+            worker.thread = CompactThread([this, &worker, flow = std::move(flow)]() mutable {
+                if (!state_->stopping) {
+                    outbound_.dispatch(std::move(flow), {}, OutboundChoice::Default, stats_,
+                                       std::nullopt);
+                }
+                worker.stream->abort();
+                worker.done.store(true, std::memory_order_release);
+            });
+            s.recent = stream.get();
+        } catch (...) {
+            // The key borrows storage from the stream. Remove it before the
+            // worker, then let the next datagram retry this destination.
+            s.targets.erase(stream->key());
+            s.workers.pop_back();
+        }
     }
 }
 
@@ -391,6 +402,19 @@ uint16_t UdpAssociate::relay_port() const {
     return 0;
 }
 
+bool UdpAssociate::start_receiver(int fd) {
+    state_->relay_fd = fd;
+    try {
+        socks_before_thread_start();
+        receiver_ = std::thread([this]() { receive_loop(); });
+    } catch (...) {
+        ::close(fd);
+        state_->relay_fd = -1;
+        return false;
+    }
+    return true;
+}
+
 bool UdpAssociate::start(uint32_t client_ip) {
     in_addr addr{};
     addr.s_addr = client_ip;
@@ -425,9 +449,7 @@ bool UdpAssociate::start(const std::string& bind_host) {
             ::close(fd);
             return false;
         }
-        state_->relay_fd = fd;
-        receiver_ = std::thread([this]() { receive_loop(); });
-        return true;
+        return start_receiver(fd);
     }
 
     in6_addr v6{};
@@ -448,9 +470,7 @@ bool UdpAssociate::start(const std::string& bind_host) {
             ::close(fd);
             return false;
         }
-        state_->relay_fd = fd;
-        receiver_ = std::thread([this]() { receive_loop(); });
-        return true;
+        return start_receiver(fd);
     }
 
     return false;
