@@ -79,6 +79,12 @@ sequenceDiagram
     end
 ```
 
+The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`.
+Shutdown signals the pipe and joins the accept thread before closing the listener.
+It shuts down active client sockets and waits for all connection workers. Each
+worker untracks its socket before close, so descriptor reuse cannot remove a newer
+connection from the active set.
+
 UDP state per association:
 
 ```mermaid
@@ -122,6 +128,7 @@ Landing `settings`:
 |---|---|
 | `socks_connect` | noauth CONNECT end to end through `Outbound` to a TCP echo |
 | `socks_auth` | password auth: wrong credentials refused, correct credentials relay |
+| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active clients |
 | `socks_udp` | UDP ASSOCIATE: wrapped datagram to a UDP echo, reply re-wrapped |
 | `socks_landing` | landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite), multi-landing failover |
 

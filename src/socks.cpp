@@ -493,12 +493,9 @@ SocksInbound::SocksInbound(std::string tag, Outbound& outbound, Stats& stats,
 
 SocksInbound::~SocksInbound() {
     stopping_.store(true);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
+    stop_.signal();
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
 
     std::unique_lock<std::mutex> lock(conn_mutex_);
     for (int fd : active_fds_) {
@@ -513,6 +510,7 @@ void SocksInbound::untrack_fd(int fd) {
 }
 
 bool SocksInbound::listen(const std::string& address, uint16_t port) {
+    if (listen_fd_ >= 0) return false;
     std::string clean_addr = strip_brackets(address);
     sockaddr_storage ss{};
     socklen_t ss_len = 0;
@@ -532,7 +530,7 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
         }
     }
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-        ::listen(fd, 64) < 0) {
+        ::listen(fd, 64) < 0 || !prepare_listener(fd) || !stop_.open()) {
         ::close(fd);
         return false;
     }
@@ -567,11 +565,8 @@ bool SocksInbound::remove_user(const std::string& email) {
 
 void SocksInbound::serve() {
     while (!stopping_.load()) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_.load()) break;
-            continue;
-        }
+        int fd = accept_client(listen_fd_, stop_);
+        if (fd < 0) break;
         tune_tcp_socket(fd);
         {
             std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -584,12 +579,11 @@ void SocksInbound::serve() {
         }
         spawn_detached_worker([this, fd]() {
             handle_connection(fd);
-            {
-                std::lock_guard<std::mutex> lock(conn_mutex_);
-                active_fds_.erase(fd);
-                --active_workers_;
-            }
-            conn_cv_.notify_all();
+            // The owner already untracked the fd before closing it. The number
+            // may now represent a new connection. Notify before releasing the
+            // last reference to the inbound protected by conn_mutex_.
+            std::lock_guard<std::mutex> lock(conn_mutex_);
+            if (--active_workers_ == 0) conn_cv_.notify_all();
         });
     }
 }

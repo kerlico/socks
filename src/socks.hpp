@@ -5,6 +5,7 @@
 /// The inbound node authenticates and hands each flow to the outbound module.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -90,6 +91,7 @@ private:
     Outbound& outbound_;
     Stats& stats_;
     bool require_password_;
+    StopPipe stop_;
     int listen_fd_{-1};
     std::thread accept_thread_;
     std::atomic<bool> stopping_{false};

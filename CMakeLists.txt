@@ -22,7 +22,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
-  foreach(t socks_connect socks_auth socks_udp socks_landing)
+  foreach(t socks_connect socks_auth socks_udp socks_landing socks_shutdown)
     kerlico_add_test(${t} SOURCES tests/${t}.cpp LIBS kerlico-socks)
   endforeach()
 endif()
