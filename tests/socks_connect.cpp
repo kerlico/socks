@@ -130,10 +130,13 @@ int main() {
     const char* payload = "ping over socks";
     assert(client.send(payload, std::strlen(payload)));
 
+    assert(::shutdown(client.fd, SHUT_WR) == 0);
     uint8_t reply[64];
     size_t n = client.receive(reply, sizeof(reply));
     assert(n == std::strlen(payload));
     assert(std::memcmp(reply, payload, n) == 0);
+
+    assert(client.receive(reply, sizeof(reply)) == 0);
 
     // Regression 1: ATYP=0x03 domain containing embedded NUL byte must be rejected.
     {

@@ -85,6 +85,9 @@ It shuts down active client sockets and waits for all connection workers. Each
 worker untracks its socket before close, so descriptor reuse cannot remove a newer
 connection from the active set.
 
+The request handler looks up the local endpoint once. CONNECT reuses that
+address for the reply and UDP ASSOCIATE binds the relay to it.
+
 UDP state per association:
 
 ```mermaid
@@ -126,7 +129,7 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `socks_connect` | noauth CONNECT end to end through `Outbound` to a TCP echo |
+| `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
 | `socks_auth` | password auth: wrong credentials refused, correct credentials relay |
 | `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active clients |
 | `socks_udp` | UDP ASSOCIATE: wrapped datagram to a UDP echo, reply re-wrapped |

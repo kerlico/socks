@@ -681,10 +681,10 @@ void SocksInbound::handle_connection(int fd) {
                 ::close(fd);
                 return;
             }
-            handle_connect(fd, Destination{host, port, Transport::Tcp}, email);
+            handle_connect(fd, Destination{host, port, Transport::Tcp}, email, local_host);
             return;
         case 3:  // UDP ASSOCIATE
-            handle_associate(fd, Destination{host, port, Transport::Udp}, email);
+            handle_associate(fd, email, local_host);
             return;
         default:
             write_reply(fd, 7, zero_host, 0);
@@ -695,9 +695,7 @@ void SocksInbound::handle_connection(int fd) {
 }
 
 void SocksInbound::handle_connect(int fd, const Destination& destination,
-                                  const std::string& email) {
-    const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
+                                  const std::string& email, const std::string& local_host) {
     auto stream = std::make_shared<SocksTcpStream>(fd);
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
@@ -707,14 +705,8 @@ void SocksInbound::handle_connect(int fd, const Destination& destination,
     untrack_fd(fd);
 }
 
-void SocksInbound::handle_associate(int fd, const Destination& source,
-                                    const std::string& email) {
-    // RFC 1928 UDP ASSOCIATE: reply with the relay endpoint on the same
-    // local address family the client reached us on, then keep the control
-    // connection open while the association lives.
-    (void)source;
-    const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
+void SocksInbound::handle_associate(int fd, const std::string& email,
+                                    const std::string& local_host) {
     const std::string zero_host =
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 

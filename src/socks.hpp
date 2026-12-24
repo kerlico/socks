@@ -83,8 +83,9 @@ private:
     void serve();
     void handle_connection(int fd);
     bool authenticate(int fd, std::string& email);
-    void handle_connect(int fd, const Destination& destination, const std::string& email);
-    void handle_associate(int fd, const Destination& source, const std::string& email);
+    void handle_connect(int fd, const Destination& destination, const std::string& email,
+                        const std::string& local_host);
+    void handle_associate(int fd, const std::string& email, const std::string& local_host);
     void untrack_fd(int fd);
 
     std::string tag_;
