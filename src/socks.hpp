@@ -35,7 +35,7 @@ struct SocksAccount {
 };
 
 /// A UDP relay association: the control TCP connection and a bound UDP relay
-/// socket. Each client datagram is unwrapped and queued on a per-target flow;
+/// socket. Each client datagram is unwrapped and sent on a per-target flow;
 /// replies are re-wrapped to the association endpoint (RFC 1928 §7).
 class UdpAssociate {
 public:
@@ -56,16 +56,13 @@ public:
 private:
     struct State;
     void receive_loop();
-    void handle_parsed_packet(const std::string& host, uint16_t port, const uint8_t* payload,
-                              size_t payload_length);
-
     int control_fd_;
     std::string email_;
     std::string node_tag_;
     Outbound& outbound_;
     Stats& stats_;
-    std::shared_ptr<State> state_;
-    std::thread reply_thread_;
+    std::unique_ptr<State> state_;
+    std::thread receiver_;
 };
 
 class SocksInbound {

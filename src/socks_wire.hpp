@@ -162,47 +162,38 @@ struct UdpHeader {
     size_t payload_offset{};
 };
 
-inline std::optional<UdpHeader> parse_udp_header(const uint8_t* data, size_t length) {
-    if (length < 4 || data[0] != 0 || data[1] != 0) return std::nullopt;
-    if (data[2] != 0) return std::nullopt;  // fragmentation is refused
-    size_t at = 3;
-    std::string host;
-    switch (data[at]) {
-        case 0x01: {
-            if (length < at + 1 + 4 + 2) return std::nullopt;
-            char text[INET_ADDRSTRLEN];
-            if (::inet_ntop(AF_INET, data + at + 1, text, sizeof(text)) == nullptr) {
-                return std::nullopt;
-            }
-            host = text;
-            at += 1 + 4;
+// Validate the complete wire address without allocating or formatting an IP.
+inline std::optional<size_t> udp_payload_offset(const uint8_t* data, size_t length) {
+    if (length < 4 || data[0] || data[1] || data[2]) return std::nullopt;
+    size_t end;
+    switch (data[3]) {
+        case 0x01: end = 10; break;
+        case 0x04: end = 22; break;
+        case 0x03:
+            if (length < 5 || !data[4]) return std::nullopt;
+            end = 7 + data[4];
+            if (length < end || std::memchr(data + 5, 0, data[4])) return std::nullopt;
             break;
-        }
-        case 0x03: {
-            if (length < at + 2) return std::nullopt;
-            uint8_t name_length = data[at + 1];
-            if (name_length == 0 || length < at + 2 + name_length + 2) return std::nullopt;
-            if (std::memchr(data + at + 2, '\0', name_length) != nullptr) return std::nullopt;
-            host.assign(reinterpret_cast<const char*>(data) + at + 2, name_length);
-            at += 2 + name_length;
-            break;
-        }
-        case 0x04: {
-            if (length < at + 1 + 16 + 2) return std::nullopt;
-            char text[INET6_ADDRSTRLEN];
-            if (::inet_ntop(AF_INET6, data + at + 1, text, sizeof(text)) == nullptr) {
-                return std::nullopt;
-            }
-            host = text;
-            at += 1 + 16;
-            break;
-        }
-        default:
-            return std::nullopt;
+        default: return std::nullopt;
     }
-    uint16_t port = static_cast<uint16_t>((uint16_t(data[at]) << 8) | data[at + 1]);
-    at += 2;
-    return UdpHeader{std::move(host), port, at};
+    if (length < end) return std::nullopt;
+    return end;
+}
+
+inline std::optional<UdpHeader> parse_udp_header(const uint8_t* data, size_t length) {
+    auto end = udp_payload_offset(data, length);
+    if (!end) return std::nullopt;
+    std::string host;
+    if (data[3] == 0x03) {
+        host.assign(reinterpret_cast<const char*>(data + 5), data[4]);
+    } else {
+        char text[INET6_ADDRSTRLEN];
+        int family = data[3] == 0x01 ? AF_INET : AF_INET6;
+        if (!::inet_ntop(family, data + 4, text, sizeof(text))) return std::nullopt;
+        host = text;
+    }
+    uint16_t port = (uint16_t(data[*end - 2]) << 8) | data[*end - 1];
+    return UdpHeader{std::move(host), port, *end};
 }
 
 // Formats [RSV(2)=0, FRAG=0, ATYP, ADDR..., PORT_BE(2)] onto a stack buffer (<= 262 bytes).

@@ -100,7 +100,47 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-TCP CONNECT hands the flow to `kerlico-outbound` as a `Handoff`; the relay loop is the SDK's. UDP ASSOCIATE keeps one bound socket per control connection; each client datagram produces one `Handoff` for its target, and replies are re-wrapped to the association endpoint. No threads are created per association.
+TCP CONNECT exposes the connected client descriptor for SDK forwarding, including
+Linux `splice` and TCP half-close. The association control worker starts one UDP
+receiver and keeps the TCP control socket open.
+
+```mermaid
+flowchart LR
+    C["Client UDP"] --> V["Verify source and RFC 1928 header"]
+    V --> K["Wire target lookup"]
+    K -->|"Miss"| D["One dispatch worker per target"]
+    D --> O["Outbound routes and dials"]
+    K -->|"Dial pending or landing"| Q["Bounded FIFO"]
+    O -->|"Connected UDP socket"| N["Drain FIFO under send lock"]
+    N --> F["Native target"]
+    K -->|"Native hit"| F
+    Q -->|"Landing or fallback"| L["SDK stream relay"]
+    F --> R["Cached header + payload via sendmsg"]
+    L --> R
+    R --> C
+```
+
+The receiver latches the client address and port only after checking the control
+peer IP, header and nonzero target port. It indexes up to 1024 targets by the
+encoded `ATYP`, address and port. A last-target pointer precedes the SDK
+`FlatHashMap`. The receiver owns both indexes and removes references before
+releasing a retired worker's immutable key. Only a miss formats the destination
+and prepares the reply header.
+
+The FIFO holds at most 256 datagrams or 256 KiB per target. The SDK performs
+routing, DNS and dialing. The native adoption hook drains queued datagrams before
+allowing direct sends from the receive buffer. The dispatch worker reads replies
+on the connected socket and counts payload bytes using the SDK handles. An empty
+native datagram is valid in either direction. Native sends use `MSG_DONTWAIT`
+so a congested target can drop a packet without stalling other targets.
+Landings retain the SDK stream relay and its zero-length EOF convention.
+
+Receive timeouts allow idle checks without polling before each datagram. If
+`SO_RCVTIMEO` is unavailable the receiver uses `poll` with `MSG_DONTWAIT` and
+native adoption declines before sending any data. Activity in either direction
+keeps the 300 s idle timer alive. Shutdown stops the receiver, wakes the target
+workers and joins them before closing the shared relay socket. A native worker
+retires its target descriptor under the send lock before closing it.
 
 ## 7. Configuration
 
@@ -131,10 +171,14 @@ Landing `settings`:
 |---|---|
 | `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
 | `socks_auth` | password auth: wrong credentials refused, correct credentials relay |
-| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active clients |
-| `socks_udp` | UDP ASSOCIATE: wrapped datagram to a UDP echo, reply re-wrapped |
-| `socks_landing` | landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite), multi-landing failover |
+| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active UDP associations, with descriptor counts after each round |
+| `socks_udp` | Source checks, truncation, malformed headers, burst ordering, empty datagrams, alternating targets and byte counts |
+| `socks_landing` | landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite), multi-landing failover, FakeDNS routing through a UDP landing |
 
 ## 10. Performance
 
-SOCKS5 is a control-plane-light protocol; the relay is the SDK's shared data plane. Nothing protocol-specific is worth a dedicated baseline; see [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared data-plane techniques.
+On macOS loopback, one 200 Mbit/s stream of 1400-byte UDP payloads sent 17,857
+packets in 1 s after warmup. A process-wide scalar C++ allocation counter measured
+17,862 uplink allocations at revision `550f242` and zero with native adoption.
+Both runs delivered every packet in order. See the [optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)
+for the shared relay and benchmark methodology.
