@@ -277,6 +277,31 @@ int main() {
 
     ::close(udp);
     ::close(control);
+
+    // Regression: close UDP associations abruptly while target dispatch and
+    // replies are still in flight (exercises AssocSignal lifetime decoupling).
+    for (int round = 0; round < 16; ++round) {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(c >= 0 && ::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(send_all(c, hello, sizeof(hello)));
+        assert(recv_exact(c, method, 2) && method[1] == 0);
+        assert(send_all(c, request, sizeof(request)));
+        assert(recv_exact(c, reply, 10) && reply[1] == 0);
+        sockaddr_in r{};
+        r.sin_family = AF_INET;
+        r.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        r.sin_port = htons((uint16_t(reply[8]) << 8) | reply[9]);
+        int u = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(u >= 0);
+        const uint8_t d[] = {uint8_t(round)};
+        auto w1 = socks_wire::wrap_udp_header("127.0.0.1", echo_port, d, 1);
+        auto w2 = socks_wire::wrap_udp_header("127.0.0.1", second_port, d, 1);
+        (void)::sendto(u, w1->data(), w1->size(), 0, reinterpret_cast<sockaddr*>(&r), sizeof(r));
+        (void)::sendto(u, w2->data(), w2->size(), 0, reinterpret_cast<sockaddr*>(&r), sizeof(r));
+        ::close(c);
+        ::close(u);
+    }
+
     std::printf("socks udp associate end-to-end test ok\n");
     return 0;
 }

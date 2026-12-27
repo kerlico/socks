@@ -87,18 +87,24 @@ bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
     return false;
 }
 
+// Shared lifetime token decouples UdpTargetStream from UdpAssociate::State so
+// late shard tasks or landing threads never dereference a destroyed State.
+struct AssocSignal {
+    std::atomic<int64_t> last_activity_sec{SocksRelayReactor::now_sec()};
+    std::atomic<bool> stopping{false};
+    std::atomic<int> relay_fd{-1};
+};
+
 // One receiver owns the index. A dispatch task retains the target while it
 // dials or relays a landing, and the shard retains it after native adoption.
 class UdpTargetStream final : public InboundStream, public SocksRelayReactor::Flow,
                               public std::enable_shared_from_this<UdpTargetStream> {
 public:
     UdpTargetStream(SocksRelayReactor::Shard& shard, const void* owner, const void* group,
-                    int relay, const sockaddr_storage& client, socklen_t client_len,
-                    std::atomic<int64_t>& activity, const std::atomic<bool>& stopping,
-                    const uint8_t* wire, size_t length)
-        : shard_(shard), owner_(owner), group_(group), relay_(relay), client_(client),
-          client_len_(client_len), activity_(activity), stopping_(stopping),
-          header_size_(length) {
+                    std::shared_ptr<AssocSignal> sig, const sockaddr_storage& client,
+                    socklen_t client_len, const uint8_t* wire, size_t length)
+        : shard_(shard), owner_(owner), group_(group), sig_(std::move(sig)), client_(client),
+          client_len_(client_len), header_size_(length) {
         std::memcpy(header_, wire, length);
     }
     ~UdpTargetStream() override {
@@ -132,8 +138,10 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        if (!stopping_ && send_udp_datagram(relay_, header_, header_size_, data, length,
-                                           reinterpret_cast<const sockaddr*>(&client_), client_len_) >= 0)
+        const int rfd = sig_->relay_fd.load(std::memory_order_acquire);
+        if (!sig_->stopping.load(std::memory_order_acquire) && rfd >= 0 &&
+            send_udp_datagram(rfd, header_, header_size_, data, length,
+                              reinterpret_cast<const sockaddr*>(&client_), client_len_) >= 0)
             activity(SocksRelayReactor::now_sec());
         // A dropped local reply must not reset a pinned landing.
         return length;
@@ -165,7 +173,7 @@ public:
         if (!SocksRelayReactor::nonblocking(fd)) return false;
         set_buffer(fd, SO_RCVBUF, 1 << 20);
         std::lock_guard lock(mutex_);
-        if (closed() || stopping_) {
+        if (closed() || sig_->stopping.load(std::memory_order_acquire)) {
             ::close(fd);
             return true;
         }
@@ -185,7 +193,8 @@ public:
     }
 
     bool receive(int64_t available, int64_t now, AlignedRawBuf& scratch) override {
-        if (closed() || stopping_) return false;
+        const int rfd = sig_->relay_fd.load(std::memory_order_acquire);
+        if (closed() || sig_->stopping.load(std::memory_order_acquire) || rfd < 0) return false;
         scratch.ensure_capacity(65535 + kMaxUdpHeaderLen);
         auto* buf = scratch.data();
         std::memcpy(buf, header_, header_size_);
@@ -197,7 +206,7 @@ public:
             }
             ssize_t sent;
             do {
-                sent = ::sendto(relay_, buf, header_size_ + n, socks_wire::send_flags(),
+                sent = ::sendto(rfd, buf, header_size_ + n, socks_wire::send_flags(),
                                 reinterpret_cast<const sockaddr*>(&client_), client_len_);
             } while (sent < 0 && errno == EINTR);
             if (sent >= 0) {
@@ -209,7 +218,7 @@ public:
         return true;
     }
     bool expired(int64_t now) const override {
-        return closed() || stopping_.load(std::memory_order_relaxed) ||
+        return closed() || sig_->stopping.load(std::memory_order_acquire) ||
                now - last_active_.load(std::memory_order_relaxed) >= idle_timeout_;
     }
     void retire() override { native_fd_.store(kClosed, std::memory_order_release); }
@@ -227,7 +236,7 @@ public:
 private:
     void activity(int64_t now) {
         last_active_.store(now, std::memory_order_relaxed);
-        activity_.store(now, std::memory_order_relaxed);
+        sig_->last_activity_sec.store(now, std::memory_order_relaxed);
     }
     void send_native(int fd, const uint8_t* data, size_t size, int64_t now) {
         ssize_t sent;
@@ -244,11 +253,9 @@ private:
     SocksRelayReactor::Shard& shard_;
     const void* owner_;
     const void* group_;
-    const int relay_;
+    std::shared_ptr<AssocSignal> sig_;
     const sockaddr_storage client_;
     const socklen_t client_len_;
-    std::atomic<int64_t>& activity_;
-    const std::atomic<bool>& stopping_;
     uint8_t header_[kMaxUdpHeaderLen];
     const size_t header_size_;
     std::mutex mutex_;
@@ -273,8 +280,7 @@ struct UdpAssociate::State {
     Stats* stats{nullptr};
     StopPipe stop;
     SocksRelayReactor::Shard* shard{};
-    std::atomic<bool> stopping{false};
-    std::atomic<int64_t> last_activity_sec{SocksRelayReactor::now_sec()};
+    std::shared_ptr<AssocSignal> sig{std::make_shared<AssocSignal>()};
     std::atomic<int64_t> last_control_sec{SocksRelayReactor::now_sec()};
     sockaddr_storage control_peer{};
     bool has_control_peer{false};
@@ -289,7 +295,8 @@ struct UdpAssociate::State {
     ~State() { shutdown_all(); }
 
     void shutdown_all() {
-        stopping.store(true);
+        sig->stopping.store(true, std::memory_order_release);
+        sig->relay_fd.store(-1, std::memory_order_release);
         targets.for_each([](auto, auto& stream) { stream->abort(); });
         dials.reset();
         targets.clear();
@@ -326,7 +333,7 @@ struct UdpAssociate::State {
             client = from;
             client_len = from_length;
         }
-        last_activity_sec.store(now, std::memory_order_relaxed);
+        last_activity_sec_store(now);
         std::string_view key(reinterpret_cast<const char*>(buffer + 3), *offset - 3);
         auto* payload = buffer + *offset;
         size_t length = n - *offset;
@@ -351,8 +358,8 @@ struct UdpAssociate::State {
         auto header = parse_udp_header(buffer, n);
         if (!header) return;
         const void* eff_owner = owner ? owner : this;
-        auto stream = std::make_shared<UdpTargetStream>(*shard, eff_owner, this, relay_fd, client,
-            client_len, last_activity_sec, stopping, buffer, *offset);
+        auto stream = std::make_shared<UdpTargetStream>(*shard, eff_owner, this, sig, client,
+            client_len, buffer, *offset);
         stream->push(payload, length, now);
         Handoff flow{node_tag, email, Destination{header->host, header->port, Transport::Udp}, stream};
         try {
@@ -362,8 +369,8 @@ struct UdpAssociate::State {
             // Blocking landing streams must not starve native dials.
             if (!dials) dials = std::make_unique<CompactWorkerPool>(kMaxUdpTargets);
             dials->submit([stream, flow = std::move(flow), ob = outbound, st = stats,
-                           &stop_flag = stopping]() mutable {
-                if (!stop_flag && !stream->closed())
+                           signal = sig]() mutable {
+                if (!signal->stopping.load(std::memory_order_acquire) && !stream->closed())
                     ob->dispatch(std::move(flow), {}, OutboundChoice::Default, *st, std::nullopt);
                 stream->dispatch_done();
             });
@@ -374,12 +381,16 @@ struct UdpAssociate::State {
         }
     }
 
+    void last_activity_sec_store(int64_t now) {
+        sig->last_activity_sec.store(now, std::memory_order_relaxed);
+    }
+
     struct RelayFlow final : public SocksRelayReactor::Flow {
         explicit RelayFlow(std::shared_ptr<State> state) : state_(std::move(state)) {}
         bool retires_group() const override { return true; }
         bool receive(int64_t available, int64_t now, AlignedRawBuf& scratch) override {
             auto& s = *state_;
-            if (s.stopping) return false;
+            if (s.sig->stopping.load(std::memory_order_acquire)) return false;
 #ifdef __linux__
             (void)available;
             constexpr size_t small = 2048, tail = 65535 - small;
@@ -435,18 +446,18 @@ struct UdpAssociate::State {
         }
         bool expired(int64_t now) const override {
             auto& s = *state_;
-            if (s.stopping) return true;
+            if (s.sig->stopping.load(std::memory_order_acquire)) return true;
             if (now != s.last_reap_sec) {
                 s.reap();
                 s.last_reap_sec = now;
             }
             return s.control_fd >= 0 &&
                    now - std::max(s.last_control_sec.load(std::memory_order_relaxed),
-                                  s.last_activity_sec.load(std::memory_order_relaxed)) >=
+                                  s.sig->last_activity_sec.load(std::memory_order_relaxed)) >=
                        kUdpTargetIdleTimeout;
         }
         void retire() override {
-            state_->stopping.store(true);
+            state_->sig->stopping.store(true, std::memory_order_release);
             state_->targets.for_each([](auto, auto& stream) { stream->abort(); });
         }
     private:
@@ -468,8 +479,8 @@ struct UdpAssociate::State {
             state_->last_control_sec.store(now, std::memory_order_relaxed);
             return true;
         }
-        bool expired(int64_t) const override { return state_->stopping; }
-        void retire() override { state_->stopping.store(true); }
+        bool expired(int64_t) const override { return state_->sig->stopping.load(std::memory_order_acquire); }
+        void retire() override { state_->sig->stopping.store(true, std::memory_order_release); }
     private:
         std::shared_ptr<State> state_;
     };
@@ -502,13 +513,13 @@ void UdpAssociate::receive_loop() {
     pollfd fds[] = {{s.relay_fd, POLLIN, 0}, {s.stop.fd(), POLLIN, 0}, {control_fd_, POLLIN, 0}};
     auto last_check = SocksRelayReactor::now_sec();
     auto last_control = last_check;
-    while (!s.stopping) {
+    while (!s.sig->stopping.load(std::memory_order_acquire)) {
         int result = ::poll(fds, 3, 1000);
         if (result < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (fds[1].revents || s.stopping) break;
+        if (fds[1].revents || s.sig->stopping.load(std::memory_order_acquire)) break;
         const auto now = SocksRelayReactor::now_sec();
         if (fds[2].revents) {
             uint8_t discard[128];
@@ -520,7 +531,7 @@ void UdpAssociate::receive_loop() {
         if (now != last_check) {
             s.reap();
             last_check = now;
-            if (control_fd_ >= 0 && now - std::max(last_control, s.last_activity_sec.load()) >=
+            if (control_fd_ >= 0 && now - std::max(last_control, s.sig->last_activity_sec.load()) >=
                 kUdpTargetIdleTimeout) break;
         }
         if (!fds[0].revents) continue;
@@ -571,7 +582,7 @@ UdpAssociate::~UdpAssociate() {
         if (control_fd_ >= 0) ::close(control_fd_);
         return;
     }
-    state_->stopping.store(true);
+    state_->sig->stopping.store(true, std::memory_order_release);
     state_->stop.signal();
     if (receiver_.joinable()) receiver_.join();
     state_->targets.for_each([](auto, auto& stream) { stream->abort(); });
@@ -607,7 +618,7 @@ bool UdpAssociate::attach_to_reactor(const void* owner,
 }
 
 int64_t UdpAssociate::last_activity_steady_sec() const noexcept {
-    return state_ ? state_->last_activity_sec.load(std::memory_order_relaxed) : 0;
+    return state_ ? state_->sig->last_activity_sec.load(std::memory_order_relaxed) : 0;
 }
 
 uint16_t UdpAssociate::relay_port() const {
@@ -634,6 +645,7 @@ bool UdpAssociate::start_receiver(int fd, bool threaded) {
         return false;
     }
     state_->relay_fd = fd;
+    state_->sig->relay_fd.store(fd, std::memory_order_release);
     try {
         if (threaded) {
             socks_before_thread_start();
@@ -647,6 +659,7 @@ bool UdpAssociate::start_receiver(int fd, bool threaded) {
         state_->stop.reset();
         ::close(fd);
         state_->relay_fd = -1;
+        state_->sig->relay_fd.store(-1, std::memory_order_release);
         return false;
     }
     return true;
