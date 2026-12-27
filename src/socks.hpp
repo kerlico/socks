@@ -35,6 +35,8 @@ void socks_before_thread_start();
 inline void socks_before_thread_start() noexcept {}
 #endif
 
+class SocksRelayReactor;
+
 struct SocksAccount {
     std::string email;
     std::string user;
@@ -61,14 +63,17 @@ public:
     int64_t last_activity_steady_sec() const noexcept;
 
 private:
+    friend class SocksInbound;
     struct State;
-    bool start_receiver(int fd);
+    bool bind_relay(const std::string& host, bool threaded);
+    bool start_receiver(int fd, bool threaded);
     void receive_loop();
     int control_fd_;
     std::string email_;
     std::string node_tag_;
     Outbound& outbound_;
     Stats& stats_;
+    std::shared_ptr<SocksRelayReactor> reactor_;
     std::unique_ptr<State> state_;
     std::thread receiver_;
 };
@@ -98,6 +103,7 @@ private:
     Stats& stats_;
     bool require_password_;
     StopPipe stop_;
+    std::shared_ptr<SocksRelayReactor> reactor_;
     int listen_fd_{-1};
     std::thread accept_thread_;
     std::atomic<bool> stopping_{false};

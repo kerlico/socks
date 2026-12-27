@@ -33,7 +33,7 @@ public:
         assert(stop_.open());
         thread_ = std::thread([this] {
             while (stop_.wait_readable(fd_) == 1) {
-                uint8_t buffer[2048];
+                uint8_t buffer[8192];
                 sockaddr_in from{};
                 socklen_t length = sizeof(from);
                 ssize_t n = ::recvfrom(fd_, buffer, sizeof(buffer), MSG_DONTWAIT,
@@ -236,7 +236,7 @@ int main() {
         ++bytes;
     }
     auto expect = [&](const std::vector<uint8_t>& data) {
-        uint8_t result[2048];
+        uint8_t result[8192];
         assert(::recv(udp, result, sizeof(result), 0) == ssize_t(data.size()));
         assert(std::memcmp(result, data.data(), data.size()) == 0);
     };
@@ -251,6 +251,19 @@ int main() {
             bytes += length;
         }
     }
+    // A domain that looks like an IP keeps its original wire address. A
+    // datagram above the fast receive size can appear anywhere in a batch.
+    std::vector<uint8_t> domain{0, 0, 0, 3, 9, '1', '2', '7', '.', '0', '.', '0', '.', '1',
+                                uint8_t(echo_port >> 8), uint8_t(echo_port)};
+    burst.clear();
+    for (size_t n : {0, 1, 4096, 2048, 0, 2049}) {
+        auto raw = domain;
+        raw.resize(raw.size() + n, uint8_t(n + 1));
+        send_packet(udp, raw);
+        burst.push_back(std::move(raw));
+        bytes += n;
+    }
+    for (const auto& data : burst) expect(data);
     // Successful sends count application payload only, once in each direction.
     for (const auto* direction : {"uplink", "downlink"}) {
         for (const auto* prefix : {"user>>>socks", "inbound>>>udp-node", "outbound>>>native-v4"}) {

@@ -5,6 +5,7 @@
 //! endpoint, and the outbound module dials the target like any UDP destination.
 
 #include "socks.hpp"
+#include "socks_reactor.hpp"
 #include "socks_wire.hpp"
 #include "kerlico/core/fast_containers.hpp"
 
@@ -12,7 +13,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <list>
 #include <poll.h>
 #include <string_view>
 
@@ -20,7 +20,6 @@ namespace kerlico {
 
 namespace {
 
-using socks_wire::format_udp_header;
 using socks_wire::kMaxUdpHeaderLen;
 using socks_wire::parse_udp_header;
 using socks_wire::send_udp_datagram;
@@ -30,12 +29,14 @@ using socks_wire::strip_brackets;
 constexpr size_t kMaxTargetQueueBytes = 256 * 1024;
 constexpr size_t kMaxTargetQueuePackets = 256;
 constexpr size_t kMaxUdpTargets = 1024;
-constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(300);
+constexpr int64_t kUdpTargetIdleTimeout = 300;
+constexpr size_t kBatch = 64;
 
-int64_t steady_now_sec() noexcept {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+void set_buffer(int fd, int option, int bytes) {
+    if (::setsockopt(fd, SOL_SOCKET, option, &bytes, sizeof(bytes)) < 0 && bytes > (1 << 20)) {
+        bytes = 1 << 20;
+        ::setsockopt(fd, SOL_SOCKET, option, &bytes, sizeof(bytes));
+    }
 }
 
 bool extract_ip_addr(const sockaddr_storage& ss, bool& is_v4, uint32_t& v4, in6_addr& v6) {
@@ -86,29 +87,40 @@ bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
     return false;
 }
 
-// One target worker runs dispatch. While dialing or using a landing the
-// bounded FIFO owns the payloads. After native adoption only the association
-// receiver sends, and the dispatch worker itself receives the replies.
-class UdpTargetStream final : public InboundStream {
+// One receiver owns the index. A dispatch task retains the target while it
+// dials or relays a landing, and the shard retains it after native adoption.
+class UdpTargetStream final : public InboundStream, public SocksRelayReactor::Flow,
+                              public std::enable_shared_from_this<UdpTargetStream> {
 public:
-    UdpTargetStream(std::string_view key, int relay, const sockaddr_storage& client,
-                    socklen_t client_len, std::atomic<int64_t>& activity,
-                    const std::atomic<bool>& stopping, const socks_wire::UdpHeader& header)
-        : key_(key), relay_(relay), client_(client), client_len_(client_len),
-          activity_(activity), stopping_(stopping),
-          header_size_(format_udp_header(header.host, header.port, header_)) {}
-
-    std::string_view key() const { return key_; }
+    UdpTargetStream(SocksRelayReactor::Shard& shard, const void* owner, int relay,
+                    const sockaddr_storage& client, socklen_t client_len,
+                    std::atomic<int64_t>& activity, const std::atomic<bool>& stopping,
+                    const uint8_t* wire, size_t length)
+        : shard_(shard), owner_(owner), relay_(relay), client_(client), client_len_(client_len),
+          activity_(activity), stopping_(stopping), header_size_(length) {
+        std::memcpy(header_, wire, length);
+    }
+    ~UdpTargetStream() override {
+        // A concurrent sender may already have loaded native_fd_. Its receiver
+        // holds a reference through the send even after the shard retires us.
+        if (owned_fd_ >= 0) ::close(owned_fd_);
+    }
+    std::string_view key() const {
+        return {reinterpret_cast<const char*>(header_ + 3), header_size_ - 3};
+    }
+    bool closed() const { return native_fd_.load(std::memory_order_acquire) == kClosed; }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock lock(mutex_);
-        while (!closed_ && pending_.empty()) {
-            auto deadline = last_active_ + kUdpTargetIdleTimeout;
-            if (ready_.wait_until(lock, deadline) == std::cv_status::timeout &&
-                pending_.empty() && std::chrono::steady_clock::now() >=
-                    last_active_ + kUdpTargetIdleTimeout) closed_ = true;
+        while (!closed() && pending_.empty()) {
+            auto left = last_active_.load() + kUdpTargetIdleTimeout - SocksRelayReactor::now_sec();
+            if (left <= 0) {
+                native_fd_.store(kClosed);
+                return 0;
+            }
+            ready_.wait_for(lock, std::chrono::seconds(left));
         }
-        if (closed_) return 0;
+        if (closed()) return 0;
         auto pkt = std::move(pending_.front());
         pending_.pop_front();
         queued_bytes_ -= pkt.size();
@@ -119,119 +131,116 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        if (reply(data, length)) {
-            std::lock_guard lock(mutex_);
-            last_active_ = std::chrono::steady_clock::now();
-        }
-        // The stream relay treats a short write as terminal. Consume a dropped
-        // UDP reply without tearing down the landing and its pinned route.
+        if (!stopping_ && send_udp_datagram(relay_, header_, header_size_, data, length,
+                                           reinterpret_cast<const sockaddr*>(&client_), client_len_) >= 0)
+            activity(SocksRelayReactor::now_sec());
+        // A dropped local reply must not reset a pinned landing.
         return length;
     }
 
-    bool push(const uint8_t* data, size_t length) {
-        std::lock_guard lock(mutex_);
-        if (closed_) return false;
-        if (native_fd_ >= 0) {
-            send_native(data, length);
-        } else if (pending_.size() < kMaxTargetQueuePackets &&
-                   queued_bytes_ + length <= kMaxTargetQueueBytes) {
-            queued_bytes_ += length;
-            pending_.emplace_back(data, data + length);
-            last_active_ = std::chrono::steady_clock::now();
-            if (pending_.size() == 1) ready_.notify_all();
+    bool push(const uint8_t* data, size_t length, int64_t now) {
+        int fd = native_fd_.load(std::memory_order_acquire);
+        if (fd == kPending) {
+            std::lock_guard lock(mutex_);
+            fd = native_fd_.load(std::memory_order_acquire);
+            if (fd == kPending) {
+                if (pending_.size() < kMaxTargetQueuePackets &&
+                    queued_bytes_ + length <= kMaxTargetQueueBytes) {
+                    pending_.emplace_back(data, data + length);
+                    queued_bytes_ += length;
+                    last_active_.store(now, std::memory_order_relaxed);
+                    if (pending_.size() == 1) ready_.notify_all();
+                }
+                return true;
+            }
         }
+        if (fd < 0) return false;
+        send_native(fd, data, length, now);
         return true;
     }
 
     bool try_adopt_native_udp_fd(int fd, const TrafficCounters& counters, int timeout,
                                  const uint8_t* first, size_t first_len) override {
-        // A bounded receive timeout also covers platforms where shutdown of a
-        // datagram socket leaves a blocked recv asleep. Fall back before commit.
-        const timeval slice{0, 200000};
-        if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) < 0) return false;
-        {
-            std::lock_guard lock(mutex_);
-            if (closed_ || stopping_) {
-                ::close(fd);
-                return true;
-            }
-            native_fd_ = fd;
-            counters_ = counters;
-            // Publish the connected fd only after draining earlier packets.
-            if (first) send_native(first, first_len);
-            for (const auto& pkt : pending_) send_native(pkt.data(), pkt.size());
-            pending_.clear();
-            pending_.shrink_to_fit();
-            queued_bytes_ = 0;
+        if (!SocksRelayReactor::nonblocking(fd)) return false;
+        set_buffer(fd, SO_RCVBUF, 1 << 20);
+        std::lock_guard lock(mutex_);
+        if (closed() || stopping_) {
+            ::close(fd);
+            return true;
         }
-
-        uint8_t buffer[65535];
-        auto last_reply = std::chrono::steady_clock::now();
-        while (!stopping_) {
-            ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
-            if (stopping_) break;
-            if (n >= 0) {
-                if (reply(buffer, size_t(n))) {
-                    credit(counters_.downlink, size_t(n));
-                    last_reply = std::chrono::steady_clock::now();
-                }
-                continue;
-            }
-            if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) break;
-            std::lock_guard lock(mutex_);
-            if (std::chrono::steady_clock::now() - std::max(last_active_, last_reply) >=
-                std::chrono::seconds(timeout)) {
-                closed_ = true;
-                break;
-            }
-        }
-        // This worker is the only reader. Retire the fd under the same lock as
-        // sends and shutdown, then release its number once all I/O has stopped.
-        {
-            std::lock_guard lock(mutex_);
-            closed_ = true;
-            native_fd_ = -1;
-        }
-        ::close(fd);
+        owned_fd_ = fd;
+        counters_.handles = counters;
+        idle_timeout_ = timeout;
+        const auto now = SocksRelayReactor::now_sec();
+        if (first) send_native(fd, first, first_len, now);
+        for (const auto& pkt : pending_) send_native(fd, pkt.data(), pkt.size(), now);
+        pending_.clear();
+        pending_.shrink_to_fit();
+        queued_bytes_ = 0;
+        // Shutdown takes this same lock before posting the owner barrier.
+        native_fd_.store(fd, std::memory_order_release);
+        shard_.add(owner_, fd, shared_from_this());
         return true;
     }
 
+    bool receive(int64_t available, int64_t now, AlignedRawBuf& scratch) override {
+        if (closed() || stopping_) return false;
+        scratch.ensure_capacity(65535 + kMaxUdpHeaderLen);
+        auto* buf = scratch.data();
+        std::memcpy(buf, header_, header_size_);
+        for (size_t i = 0; i < kBatch; ++i) {
+            ssize_t n = ::recv(owned_fd_, buf + header_size_, 65535, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return errno == EAGAIN || errno == EWOULDBLOCK;
+            }
+            ssize_t sent;
+            do {
+                sent = ::sendto(relay_, buf, header_size_ + n, socks_wire::send_flags(),
+                                reinterpret_cast<const sockaddr*>(&client_), client_len_);
+            } while (sent < 0 && errno == EINTR);
+            if (sent >= 0) {
+                activity(now);
+                counters_.add_down(n);
+            }
+            if (available >= 0 && (available -= n) <= 0) break;
+        }
+        return true;
+    }
+    bool expired(int64_t now) const override {
+        return closed() || now - last_active_.load(std::memory_order_relaxed) >= idle_timeout_;
+    }
+    void retire() override { native_fd_.store(kClosed, std::memory_order_release); }
     void abort() override {
         std::lock_guard lock(mutex_);
-        closed_ = true;
+        retire();
         pending_.clear();
-        if (native_fd_ >= 0) ::shutdown(native_fd_, SHUT_RDWR);
         ready_.notify_all();
+    }
+    void dispatch_done() {
+        std::lock_guard lock(mutex_);
+        if (owned_fd_ < 0) retire();
     }
 
 private:
-    static void credit(const std::shared_ptr<std::atomic<uint64_t>> (&handles)[3], size_t n) {
-        for (const auto& handle : handles) handle->fetch_add(n, std::memory_order_relaxed);
+    void activity(int64_t now) {
+        last_active_.store(now, std::memory_order_relaxed);
+        activity_.store(now, std::memory_order_relaxed);
     }
-
-    void send_native(const uint8_t* data, size_t size) {
+    void send_native(int fd, const uint8_t* data, size_t size, int64_t now) {
         ssize_t sent;
         do {
-            sent = ::send(native_fd_, data, size, MSG_DONTWAIT | socks_wire::send_flags());
+            sent = ::send(fd, data, size, MSG_DONTWAIT | socks_wire::send_flags());
         } while (sent < 0 && errno == EINTR);
         if (sent >= 0) {
-            credit(counters_.uplink, size_t(sent));
-            last_active_ = std::chrono::steady_clock::now();
+            counters_.add_up(sent);
+            last_active_.store(now, std::memory_order_relaxed);
         }
     }
 
-    bool reply(const uint8_t* data, size_t length) {
-        if (stopping_ || !header_size_) return false;
-        if (send_udp_datagram(relay_, header_, header_size_, data, length,
-                              reinterpret_cast<const sockaddr*>(&client_), client_len_) < 0) {
-            return false;
-        }
-        activity_.store(steady_now_sec(), std::memory_order_relaxed);
-        return true;
-    }
-
-    const std::string key_;
+    static constexpr int kPending = -1, kClosed = -2;
+    SocksRelayReactor::Shard& shard_;
+    const void* owner_;
     const int relay_;
     const sockaddr_storage client_;
     const socklen_t client_len_;
@@ -243,123 +252,168 @@ private:
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
     size_t queued_bytes_{0};
-    bool closed_{false};
-    int native_fd_{-1};
-    TrafficCounters counters_;
-    std::chrono::steady_clock::time_point last_active_{std::chrono::steady_clock::now()};
+    int owned_fd_{-1};
+    int idle_timeout_{};
+    std::atomic<int> native_fd_{kPending};
+    SocksTrafficCounters counters_;
+    std::atomic<int64_t> last_active_{SocksRelayReactor::now_sec()};
 };
-
 }  // namespace
 
 struct UdpAssociate::State {
-    struct Worker {
-        std::shared_ptr<UdpTargetStream> stream;
-        std::atomic<bool> done{false};
-        CompactThread thread;
-    };
-
     int relay_fd{-1};
+    StopPipe stop;
+    SocksRelayReactor::Shard* shard{};
     std::atomic<bool> stopping{false};
-    std::atomic<int64_t> last_activity_sec{steady_now_sec()};
+    std::atomic<int64_t> last_activity_sec{SocksRelayReactor::now_sec()};
     sockaddr_storage control_peer{};
     bool has_control_peer{false};
     sockaddr_storage client{};
     socklen_t client_len{0};
+    FlatHashMap<std::string_view, std::shared_ptr<UdpTargetStream>> targets;
+    std::array<UdpTargetStream*, 4> mru{};
+    size_t next_slot{};
+    std::unique_ptr<CompactWorkerPool> dials;
 
-    // Only the receiver mutates the index. Its keys borrow immutable storage
-    // from the workers, erased along with the MRU before freeing the stream.
-    FlatHashMap<std::string_view, UdpTargetStream*> targets;
-    UdpTargetStream* recent{};
-    std::list<Worker> workers;
-
+    void erase(std::string_view key) {
+        for (auto& ptr : mru) if (ptr && ptr->key() == key) ptr = nullptr;
+        targets.erase(key);
+    }
     void reap() {
-        for (auto it = workers.begin(); it != workers.end();) {
-            if (!it->done.load(std::memory_order_acquire)) {
-                ++it;
-                continue;
-            }
-            it->thread.join();
-            if (recent == it->stream.get()) recent = nullptr;
-            auto* hit = targets.find(it->stream->key());
-            if (hit && *hit == it->stream.get()) targets.erase(it->stream->key());
-            it = workers.erase(it);
-        }
+        SmallVec<std::string_view, 16> closed;
+        targets.for_each([&](std::string_view key, const auto& ptr) {
+            if (ptr->closed()) closed.push_back(key);
+        });
+        for (auto key : closed) erase(key);
+        if (dials && dials->inflight_tasks() == 0) dials.reset();
     }
 };
 
 void UdpAssociate::receive_loop() {
     auto& s = *state_;
-    uint8_t buffer[65535];
-    const timeval slice{0, 200000};
-    const bool timed = ::setsockopt(s.relay_fd, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) == 0;
-    while (!s.stopping) {
-        if (!timed) {
-            pollfd pfd{s.relay_fd, POLLIN, 0};
-            if (::poll(&pfd, 1, 200) <= 0) continue;
-        }
-        sockaddr_storage from{};
-        socklen_t from_length = sizeof(from);
-        ssize_t n = ::recvfrom(s.relay_fd, buffer, sizeof(buffer), timed ? 0 : MSG_DONTWAIT,
-                               reinterpret_cast<sockaddr*>(&from), &from_length);
-        if (s.stopping) break;
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) s.reap();
-            continue;
-        }
+    auto process = [&](const uint8_t* buffer, size_t n, const sockaddr_storage& from,
+                       socklen_t from_length, int64_t now) {
         if (s.client_len ? !same_sockaddr(s.client, from)
-                         : s.has_control_peer && !same_ip(s.control_peer, from)) continue;
-
-        auto offset = socks_wire::udp_payload_offset(buffer, size_t(n));
-        if (!offset || (buffer[*offset - 2] == 0 && buffer[*offset - 1] == 0)) continue;
+                         : s.has_control_peer && !same_ip(s.control_peer, from)) return;
+        auto offset = socks_wire::udp_payload_offset(buffer, n);
+        if (!offset || !(buffer[*offset - 2] | buffer[*offset - 1])) return;
         if (!s.client_len) {
             s.client = from;
             s.client_len = from_length;
         }
-        s.last_activity_sec.store(steady_now_sec(), std::memory_order_relaxed);
-        // ATYP, address (including the domain length), and big-endian port.
+        s.last_activity_sec.store(now, std::memory_order_relaxed);
         std::string_view key(reinterpret_cast<const char*>(buffer + 3), *offset - 3);
-        if (!s.recent || s.recent->key() != key) {
-            auto hit = s.targets.find(key);
-            s.recent = hit ? *hit : nullptr;
-        }
         auto* payload = buffer + *offset;
-        size_t length = size_t(n) - *offset;
-        if (s.recent) {
-            if (s.recent->push(payload, length)) continue;
-            // A closed worker may still be unwinding dispatch. Drop the index
-            // now so this datagram can start a new flow without waiting.
-            s.targets.erase(key);
-            s.recent = nullptr;
+        size_t length = n - *offset;
+        UdpTargetStream* hit = nullptr;
+        for (auto* ptr : s.mru) {
+            if (ptr && ptr->key() == key) { hit = ptr; break; }
         }
-
-        s.reap();
-        if (s.workers.size() >= kMaxUdpTargets) continue;
-        auto header = parse_udp_header(buffer, size_t(n));
-        if (!header) continue;
-        auto stream = std::make_shared<UdpTargetStream>(key, s.relay_fd, s.client, s.client_len,
-                                                        s.last_activity_sec, s.stopping, *header);
-        stream->push(payload, length);
+        if (!hit) {
+            if (auto* ptr = s.targets.find(key)) {
+                hit = ptr->get();
+                s.mru[s.next_slot++ % s.mru.size()] = hit;
+            }
+        }
+        if (hit) {
+            if (hit->push(payload, length, now)) return;
+            s.erase(key);
+        }
+        if (s.targets.size() >= kMaxUdpTargets) {
+            s.reap();
+            if (s.targets.size() >= kMaxUdpTargets) return;
+        }
+        auto header = parse_udp_header(buffer, n);
+        if (!header) return;
+        auto stream = std::make_shared<UdpTargetStream>(*s.shard, &s, s.relay_fd, s.client,
+            s.client_len, s.last_activity_sec, s.stopping, buffer, *offset);
+        stream->push(payload, length, now);
         Handoff flow{node_tag_, email_, Destination{header->host, header->port, Transport::Udp}, stream};
-        auto& worker = s.workers.emplace_back();
-        worker.stream = stream;
         try {
-            s.targets.try_emplace(stream->key(), stream.get());
+            s.targets.try_emplace(stream->key(), stream);
             socks_before_thread_start();
-            worker.thread = CompactThread([this, &worker, flow = std::move(flow)]() mutable {
-                if (!state_->stopping) {
-                    outbound_.dispatch(std::move(flow), {}, OutboundChoice::Default, stats_,
-                                       std::nullopt);
-                }
-                worker.stream->abort();
-                worker.done.store(true, std::memory_order_release);
+            // Bound concurrent dispatches by the association target limit.
+            // Blocking landing streams must not starve native dials.
+            if (!s.dials) s.dials = std::make_unique<CompactWorkerPool>(kMaxUdpTargets);
+            s.dials->submit([this, stream, flow = std::move(flow)]() mutable {
+                if (!state_->stopping && !stream->closed())
+                    outbound_.dispatch(std::move(flow), {}, OutboundChoice::Default, stats_, std::nullopt);
+                stream->dispatch_done();
             });
-            s.recent = stream.get();
+            s.mru[s.next_slot++ % s.mru.size()] = stream.get();
         } catch (...) {
-            // The key borrows storage from the stream. Remove it before the
-            // worker, then let the next datagram retry this destination.
-            s.targets.erase(stream->key());
-            s.workers.pop_back();
+            stream->abort();
+            s.erase(key);
         }
+    };
+
+#ifdef __linux__
+    // A short first datagram cannot rule out a later jumbo packet in the same
+    // recvmmsg call. Use a demand-paged second span for each slot's overflow.
+    constexpr size_t small = 2048, tail = 65535 - small;
+    AlignedRawBuf slab(kBatch * small), overflow(kBatch * tail);
+    sockaddr_storage peers[kBatch];
+    mmsghdr msgs[kBatch]{};
+    iovec iov[kBatch][2];
+    for (size_t i = 0; i < kBatch; ++i) {
+        iov[i][0] = {slab.data() + i * small, small};
+        iov[i][1] = {overflow.data() + i * tail, tail};
+        msgs[i].msg_hdr.msg_iov = iov[i];
+        msgs[i].msg_hdr.msg_iovlen = 2;
+        msgs[i].msg_hdr.msg_name = &peers[i];
+    }
+#endif
+    uint8_t buffer[65535];
+    pollfd fds[] = {{s.relay_fd, POLLIN, 0}, {s.stop.fd(), POLLIN, 0}, {control_fd_, POLLIN, 0}};
+    auto last_check = SocksRelayReactor::now_sec();
+    auto last_control = last_check;
+    while (!s.stopping) {
+        int result = ::poll(fds, 3, 1000);
+        if (result < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[1].revents || s.stopping) break;
+        const auto now = SocksRelayReactor::now_sec();
+        if (fds[2].revents) {
+            uint8_t discard[128];
+            auto n = ::recv(control_fd_, discard, sizeof(discard), MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n <= 0) break;
+            last_control = now;
+        }
+        if (now != last_check) {
+            s.reap();
+            last_check = now;
+            if (control_fd_ >= 0 && now - std::max(last_control, s.last_activity_sec.load()) >=
+                kUdpTargetIdleTimeout) break;
+        }
+        if (!fds[0].revents) continue;
+#ifdef __linux__
+        for (auto& msg : msgs) msg.msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+        int count = ::recvmmsg(s.relay_fd, msgs, kBatch, MSG_DONTWAIT, nullptr);
+        for (int i = 0; i < count; ++i) {
+            auto* data = slab.data() + i * small;
+            if (msgs[i].msg_len > small) {
+                std::memcpy(buffer, data, small);
+                std::memcpy(buffer + small, overflow.data() + i * tail, msgs[i].msg_len - small);
+                data = buffer;
+            }
+            process(data, msgs[i].msg_len, peers[i], msgs[i].msg_hdr.msg_namelen, now);
+        }
+#else
+        for (size_t i = 0; i < kBatch; ++i) {
+            sockaddr_storage from;
+            socklen_t len = sizeof(from);
+            auto n = ::recvfrom(s.relay_fd, buffer, sizeof(buffer), MSG_DONTWAIT,
+                                reinterpret_cast<sockaddr*>(&from), &len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            process(buffer, size_t(n), from, len, now);
+        }
+#endif
     }
 }
 
@@ -374,10 +428,12 @@ UdpAssociate::UdpAssociate(int control_fd, std::string email, Outbound& outbound
 
 UdpAssociate::~UdpAssociate() {
     state_->stopping.store(true);
-    if (state_->relay_fd >= 0) ::shutdown(state_->relay_fd, SHUT_RDWR);
+    state_->stop.signal();
     if (receiver_.joinable()) receiver_.join();
-    for (auto& worker : state_->workers) worker.stream->abort();
-    for (auto& worker : state_->workers) worker.thread.join();
+    state_->targets.for_each([](auto, auto& stream) { stream->abort(); });
+    if (state_->shard) state_->shard->close_owner_sync(state_.get());
+    state_->dials.reset();
+    state_->targets.clear();
     if (state_->relay_fd >= 0) ::close(state_->relay_fd);
     if (control_fd_ >= 0) ::close(control_fd_);
 }
@@ -402,12 +458,23 @@ uint16_t UdpAssociate::relay_port() const {
     return 0;
 }
 
-bool UdpAssociate::start_receiver(int fd) {
+bool UdpAssociate::start_receiver(int fd, bool threaded) {
+    set_buffer(fd, SO_RCVBUF, 4 << 20);
+    set_buffer(fd, SO_SNDBUF, 1 << 20);
+    if (!SocksRelayReactor::nonblocking(fd) || !state_->stop.open()) {
+        ::close(fd);
+        return false;
+    }
     state_->relay_fd = fd;
     try {
         socks_before_thread_start();
-        receiver_ = std::thread([this]() { receive_loop(); });
+        reactor_ = SocksRelayReactor::acquire();
+        state_->shard = &reactor_->shard(state_.get());
+        if (threaded) receiver_ = std::thread([this]() { receive_loop(); });
     } catch (...) {
+        state_->shard = nullptr;
+        reactor_.reset();
+        state_->stop.reset();
         ::close(fd);
         state_->relay_fd = -1;
         return false;
@@ -424,6 +491,10 @@ bool UdpAssociate::start(uint32_t client_ip) {
 }
 
 bool UdpAssociate::start(const std::string& bind_host) {
+    return bind_relay(bind_host, true);
+}
+
+bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
     if (state_->relay_fd >= 0) return false;
     if (control_fd_ >= 0) {
         sockaddr_storage peer{};
@@ -449,7 +520,7 @@ bool UdpAssociate::start(const std::string& bind_host) {
             ::close(fd);
             return false;
         }
-        return start_receiver(fd);
+        return start_receiver(fd, threaded);
     }
 
     in6_addr v6{};
@@ -470,7 +541,7 @@ bool UdpAssociate::start(const std::string& bind_host) {
             ::close(fd);
             return false;
         }
-        return start_receiver(fd);
+        return start_receiver(fd, threaded);
     }
 
     return false;

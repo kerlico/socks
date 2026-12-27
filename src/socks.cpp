@@ -1,4 +1,5 @@
 #include "socks.hpp"
+#include "socks_reactor.hpp"
 #include "socks_wire.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
@@ -537,10 +538,12 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
     listen_fd_ = fd;
     try {
         socks_before_thread_start();
+        reactor_ = SocksRelayReactor::acquire();
         accept_thread_ = std::thread([this]() { serve(); });
     } catch (...) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        reactor_.reset();
         stop_.reset();
         return false;
     }
@@ -723,7 +726,7 @@ void SocksInbound::handle_associate(int fd, const std::string& email,
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
-    if (!association.start(local_host)) {
+    if (!association.bind_relay(local_host, false)) {
         write_reply(fd, 1, zero_host, 0);
         untrack_fd(fd);
         return;  // UdpAssociate destructor closes fd
@@ -731,32 +734,8 @@ void SocksInbound::handle_associate(int fd, const std::string& email,
 
     write_reply(fd, 0, local_host, association.relay_port());
 
-    static constexpr int64_t kAssociateIdleSec = 300;
-    int64_t last_ctrl_sec = association.last_activity_steady_sec();
-    for (;;) {
-        if (stopping_.load(std::memory_order_relaxed)) break;
-        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch())
-                                    .count();
-        const int64_t latest =
-            std::max(last_ctrl_sec, association.last_activity_steady_sec());
-        if (now_sec - latest >= kAssociateIdleSec) break;
-
-        pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 1000);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) continue;
-        uint8_t byte = 0;
-        ssize_t n = ::recv(fd, &byte, 1, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        last_ctrl_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
-    }
+    // The control worker now also receives UDP and observes the stop pipe.
+    association.receive_loop();
     untrack_fd(fd);
 }
 
