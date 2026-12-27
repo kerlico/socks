@@ -19,7 +19,6 @@ using socks_wire::encode_address_to;
 using socks_wire::format_udp_header;
 using socks_wire::kMaxEncodedAddressLen;
 using socks_wire::kMaxUdpHeaderLen;
-using socks_wire::parse_udp_header;
 using socks_wire::read_address;
 using socks_wire::read_exact;
 using socks_wire::send_flags;
@@ -401,7 +400,7 @@ public:
           udp_fd_(udp_fd),
           relay_addr_(relay_addr),
           relay_len_(relay_len),
-          destination_(std::move(destination)),
+          header_len_(format_udp_header(destination.host, destination.port, header_)),
           last_activity_sec_(now_steady_sec()) {}
 
     ~SocksUdpLandingStream() override {
@@ -423,7 +422,6 @@ public:
     size_t read(uint8_t* buffer, size_t capacity) override {
         static constexpr int64_t kUdpIdleTimeoutSec = 300;
         static constexpr int kPollSliceMs = 500;
-        uint8_t raw[65'535];
         for (;;) {
             if (closed_.load(std::memory_order_acquire)) return 0;
             if (now_steady_sec() - last_activity_sec_.load(std::memory_order_relaxed) >=
@@ -458,7 +456,7 @@ public:
 
             sockaddr_storage from{};
             socklen_t from_len = sizeof(from);
-            ssize_t n = ::recvfrom(udp_fd_, raw, sizeof(raw), 0,
+            ssize_t n = ::recvfrom(udp_fd_, rx_buf_.data(), rx_buf_.capacity(), 0,
                                    reinterpret_cast<sockaddr*>(&from), &from_len);
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -467,25 +465,23 @@ public:
             }
             if (n == 0) continue;
 
-            auto hdr = parse_udp_header(raw, static_cast<size_t>(n));
-            if (!hdr.has_value()) continue;
+            auto offset = socks_wire::udp_payload_offset(rx_buf_.data(), static_cast<size_t>(n));
+            if (!offset.has_value()) continue;
             last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
-            size_t payload_len = static_cast<size_t>(n) - hdr->payload_offset;
+            size_t payload_len = static_cast<size_t>(n) - *offset;
             size_t copy_len = std::min(capacity, payload_len);
             if (copy_len > 0) {
-                std::memcpy(buffer, raw + hdr->payload_offset, copy_len);
+                std::memcpy(buffer, rx_buf_.data() + *offset, copy_len);
             }
             return copy_len;
         }
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        uint8_t hdr[kMaxUdpHeaderLen];
-        size_t hdr_len = format_udp_header(destination_.host, destination_.port, hdr);
-        if (hdr_len == 0) {
+        if (header_len_ == 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
-        if (send_udp_datagram(udp_fd_, hdr, hdr_len, data, length,
+        if (send_udp_datagram(udp_fd_, header_, header_len_, data, length,
                               reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_) < 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
@@ -504,7 +500,9 @@ private:
     int udp_fd_;
     sockaddr_storage relay_addr_;
     socklen_t relay_len_;
-    Destination destination_;
+    uint8_t header_[kMaxUdpHeaderLen];
+    size_t header_len_{0};
+    AlignedRawBuf rx_buf_{65535};
     std::atomic<bool> closed_{false};
     std::atomic<int64_t> last_activity_sec_{0};
 };
