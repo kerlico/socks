@@ -107,8 +107,8 @@ Spawn `SocksInbound` (`127.0.0.1:0`, no-auth) + `Outbound` (`NativeV4`) in an is
 
 ```bash
 export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/socks -B build-socks \
-  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico
+cmake -S . -B build-socks \
+  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=<path-to-kerlico>
 cmake --build build-socks -j8
 ctest --test-dir build-socks --output-on-failure --no-tests=error
 
@@ -116,14 +116,14 @@ for t in build-socks/tests/kerlico_socks_test_*; do
   leaks --atExit -- "$t"
 done
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/socks -B build-socks-asan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-socks-asan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer"
 cmake --build build-socks-asan -j8
 ctest --test-dir build-socks-asan --output-on-failure
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/socks -B build-socks-tsan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-socks-tsan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer"
 cmake --build build-socks-tsan -j8
 ctest --test-dir build-socks-tsan --output-on-failure
