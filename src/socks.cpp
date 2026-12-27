@@ -1,4 +1,5 @@
 #include "socks.hpp"
+#include "socks_reactor.hpp"
 #include "socks_wire.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
@@ -18,7 +19,6 @@ using socks_wire::encode_address_to;
 using socks_wire::format_udp_header;
 using socks_wire::kMaxEncodedAddressLen;
 using socks_wire::kMaxUdpHeaderLen;
-using socks_wire::parse_udp_header;
 using socks_wire::read_address;
 using socks_wire::read_exact;
 using socks_wire::send_flags;
@@ -64,9 +64,11 @@ void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port)
 
 /// The client's TCP control flow handed to the outbound module. The SOCKS
 /// reply is sent by report_connect once the dial result is known.
-class SocksTcpStream : public InboundStream {
+class SocksTcpStream : public InboundStream,
+                       public std::enable_shared_from_this<SocksTcpStream> {
 public:
-    explicit SocksTcpStream(int fd) : fd_(fd), peer_port_(0) {}
+    SocksTcpStream(int fd, SocksInbound* owner, SocksRelayReactor& reactor)
+        : owner_(owner), reactor_(reactor), fd_(fd), peer_port_(0) {}
 
     ~SocksTcpStream() override {
         if (fd_ >= 0) ::close(fd_);
@@ -81,7 +83,6 @@ public:
                 (local_host_.find(':') != std::string::npos) ? "::" : "0.0.0.0";
             write_reply(fd_, 3, zero_host, 0);
         }
-        replied_.store(true, std::memory_order_release);
     }
 
     bool needs_connect_reply_before_sniff() const override { return true; }
@@ -120,6 +121,10 @@ public:
         for (;;) {
             ssize_t n = ::recv(fd_, buffer, capacity, 0);
             if (n < 0 && errno == EINTR) continue;
+            auto now = SocksRelayReactor::now_sec();
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                now - last_active_.load(std::memory_order_relaxed) < 300) continue;
+            if (n > 0) last_active_.store(now, std::memory_order_relaxed);
             return n <= 0 ? 0 : static_cast<size_t>(n);
         }
     }
@@ -130,6 +135,7 @@ public:
             ssize_t n = ::send(fd_, data + done, length - done, send_flags());
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return done;
+            last_active_.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
             done += static_cast<size_t>(n);
         }
         return length;
@@ -143,10 +149,26 @@ public:
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
-    int splice_read_fd() const override { return fd_; }
+    int splice_read_fd() const override { return -1; }
+    int splice_write_fd() const override { return -1; }
 
-    int splice_write_fd() const override {
-        return replied_.load(std::memory_order_acquire) ? fd_ : -1;
+    bool try_adopt_native_tcp_fd(int target, const TrafficCounters& counters, int timeout,
+                                 const uint8_t* first, size_t length) override {
+        SocksRelayReactor::Shard* shard;
+        try {
+            shard = &reactor_.shard(owner_);
+        } catch (...) {
+            return false;
+        }
+        int flags = ::fcntl(fd_, F_GETFL);
+        if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+        if (!SocksRelayReactor::nonblocking(target)) {
+            ::fcntl(fd_, F_SETFL, flags);
+            return false;
+        }
+        shard->add_tcp(owner_, std::make_shared<SocksTcpPair>(fd_, target, shared_from_this(),
+                                                               counters, timeout, first, length));
+        return true;
     }
 
     void note_bound(const std::string& host, uint16_t port) {
@@ -155,11 +177,13 @@ public:
     }
 
 private:
+    SocksInbound* owner_;
+    SocksRelayReactor& reactor_;
+    std::atomic<int64_t> last_active_{SocksRelayReactor::now_sec()};
     int fd_;
     std::string local_host_{"0.0.0.0"};
     uint16_t peer_port_;
     std::atomic<bool> reply_started_{false};
-    std::atomic<bool> replied_{false};
 };
 
 // -------------------- SOCKS5 Landing Client Helpers -------------------------
@@ -376,7 +400,7 @@ public:
           udp_fd_(udp_fd),
           relay_addr_(relay_addr),
           relay_len_(relay_len),
-          destination_(std::move(destination)),
+          header_len_(format_udp_header(destination.host, destination.port, header_)),
           last_activity_sec_(now_steady_sec()) {}
 
     ~SocksUdpLandingStream() override {
@@ -398,7 +422,6 @@ public:
     size_t read(uint8_t* buffer, size_t capacity) override {
         static constexpr int64_t kUdpIdleTimeoutSec = 300;
         static constexpr int kPollSliceMs = 500;
-        uint8_t raw[65'535];
         for (;;) {
             if (closed_.load(std::memory_order_acquire)) return 0;
             if (now_steady_sec() - last_activity_sec_.load(std::memory_order_relaxed) >=
@@ -433,7 +456,7 @@ public:
 
             sockaddr_storage from{};
             socklen_t from_len = sizeof(from);
-            ssize_t n = ::recvfrom(udp_fd_, raw, sizeof(raw), 0,
+            ssize_t n = ::recvfrom(udp_fd_, rx_buf_.data(), rx_buf_.capacity(), 0,
                                    reinterpret_cast<sockaddr*>(&from), &from_len);
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -442,25 +465,23 @@ public:
             }
             if (n == 0) continue;
 
-            auto hdr = parse_udp_header(raw, static_cast<size_t>(n));
-            if (!hdr.has_value()) continue;
+            auto offset = socks_wire::udp_payload_offset(rx_buf_.data(), static_cast<size_t>(n));
+            if (!offset.has_value()) continue;
             last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
-            size_t payload_len = static_cast<size_t>(n) - hdr->payload_offset;
+            size_t payload_len = static_cast<size_t>(n) - *offset;
             size_t copy_len = std::min(capacity, payload_len);
             if (copy_len > 0) {
-                std::memcpy(buffer, raw + hdr->payload_offset, copy_len);
+                std::memcpy(buffer, rx_buf_.data() + *offset, copy_len);
             }
             return copy_len;
         }
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        uint8_t hdr[kMaxUdpHeaderLen];
-        size_t hdr_len = format_udp_header(destination_.host, destination_.port, hdr);
-        if (hdr_len == 0) {
+        if (header_len_ == 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
-        if (send_udp_datagram(udp_fd_, hdr, hdr_len, data, length,
+        if (send_udp_datagram(udp_fd_, header_, header_len_, data, length,
                               reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_) < 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
@@ -479,7 +500,9 @@ private:
     int udp_fd_;
     sockaddr_storage relay_addr_;
     socklen_t relay_len_;
-    Destination destination_;
+    uint8_t header_[kMaxUdpHeaderLen];
+    size_t header_len_{0};
+    AlignedRawBuf rx_buf_{65535};
     std::atomic<bool> closed_{false};
     std::atomic<int64_t> last_activity_sec_{0};
 };
@@ -502,6 +525,8 @@ SocksInbound::~SocksInbound() {
         ::shutdown(fd, SHUT_RDWR);
     }
     conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+    lock.unlock();
+    if (reactor_) reactor_->close_owner_sync(this);
 }
 
 void SocksInbound::untrack_fd(int fd) {
@@ -537,10 +562,12 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
     listen_fd_ = fd;
     try {
         socks_before_thread_start();
+        reactor_ = SocksRelayReactor::acquire();
         accept_thread_ = std::thread([this]() { serve(); });
     } catch (...) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        reactor_.reset();
         stop_.reset();
         return false;
     }
@@ -677,8 +704,8 @@ void SocksInbound::handle_connection(int fd) {
         ::close(fd);
         return;
     }
-    // Clear handshake receive timeout; Outbound enforces steady-state 300s idle reaping.
-    set_tcp_socket_timeouts(fd, 0, 300'000);
+    // Blocking landing reads periodically recheck the bidirectional idle limit.
+    set_tcp_socket_timeouts(fd, 30'000, 300'000);
     const auto& [host, port] = *address;
     const auto [local_host, local_port] = local_socket_endpoint(fd);
     (void)local_port;
@@ -708,7 +735,7 @@ void SocksInbound::handle_connection(int fd) {
 
 void SocksInbound::handle_connect(int fd, const Destination& destination,
                                   const std::string& email, const std::string& local_host) {
-    auto stream = std::make_shared<SocksTcpStream>(fd);
+    auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
 
@@ -723,41 +750,15 @@ void SocksInbound::handle_associate(int fd, const std::string& email,
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
-    if (!association.start(local_host)) {
+    if (!association.bind_relay(local_host, false)) {
         write_reply(fd, 1, zero_host, 0);
         untrack_fd(fd);
         return;  // UdpAssociate destructor closes fd
     }
 
     write_reply(fd, 0, local_host, association.relay_port());
-
-    static constexpr int64_t kAssociateIdleSec = 300;
-    int64_t last_ctrl_sec = association.last_activity_steady_sec();
-    for (;;) {
-        if (stopping_.load(std::memory_order_relaxed)) break;
-        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch())
-                                    .count();
-        const int64_t latest =
-            std::max(last_ctrl_sec, association.last_activity_steady_sec());
-        if (now_sec - latest >= kAssociateIdleSec) break;
-
-        pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 1000);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) continue;
-        uint8_t byte = 0;
-        ssize_t n = ::recv(fd, &byte, 1, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        last_ctrl_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
-    }
     untrack_fd(fd);
+    association.attach_to_reactor(this, reactor_);
 }
 
 LandFn make_socks_landing(SocksLandingConfig config) {

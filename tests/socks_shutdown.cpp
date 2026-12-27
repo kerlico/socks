@@ -96,6 +96,45 @@ void failed_starts(Outbound& outbound, Stats& stats) {
     assert(fd_count() == before);
 }
 
+// The dispatch task returns after adoption. An active pair must still close
+// synchronously when the inbound goes away, including both read sides.
+void active_tcp(Outbound& outbound, Stats& stats) {
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    assert(::bind(listener, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+    assert(::listen(listener, 1) == 0);
+    assert(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    int client, target;
+    uint8_t byte;
+    {
+        SocksInbound node("live-tcp", outbound, stats);
+        assert(node.listen("127.0.0.1", 0));
+        client = connect_client(node.bound_port());
+        uint8_t req[]{5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1,
+                      uint8_t(port >> 8), uint8_t(port), 77};
+        assert(socks_wire::write_all(client, req, sizeof(req)));
+        uint8_t reply[12];
+        assert(socks_wire::read_exact(client, reply, sizeof(reply)));
+        assert(reply[1] == 0 && reply[3] == 0);
+        target = ::accept(listener, nullptr, nullptr);
+        assert(target >= 0);
+        set_tcp_socket_timeouts(target, 3000, 3000);
+        assert(::recv(target, &byte, 1, 0) == 1 && byte == 77);
+        assert(::send(target, &byte, 1, 0) == 1);
+        assert(::recv(client, &byte, 1, 0) == 1 && byte == 77);
+    }
+    for (int fd : {target, client}) {
+        assert(::recv(fd, &byte, 1, 0) == 0);
+        ::close(fd);
+    }
+    ::close(listener);
+}
+
 // Keep native UDP targets active while the node stops. A completed round must
 // release every fd before the next round reuses them.
 void active_associations(Outbound& outbound, Stats& stats) {
@@ -171,6 +210,7 @@ int main() {
             assert(n == 0 || (n < 0 && errno == ECONNRESET));
             ::close(fd);
         }
+        active_tcp(outbound, stats);
         active_associations(outbound, stats);
         assert(fd_count() == before);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

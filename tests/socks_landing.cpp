@@ -145,7 +145,7 @@ uint16_t start_udp_echo_v4() {
     uint16_t port = ntohs(bound.sin_port);
 
     std::thread([fd]() {
-        uint8_t buf[4096];
+        uint8_t buf[8192];
         for (;;) {
             sockaddr_in from{};
             socklen_t flen = sizeof(from);
@@ -175,7 +175,7 @@ uint16_t start_udp_echo_v6() {
     uint16_t port = ntohs(bound.sin6_port);
 
     std::thread([fd]() {
-        uint8_t buf[4096];
+        uint8_t buf[8192];
         for (;;) {
             sockaddr_in6 from{};
             socklen_t flen = sizeof(from);
@@ -354,6 +354,12 @@ int main() {
             assert(got == len);
             assert(std::memcmp(buf, msg, len) == 0);
         }
+        // Exercise >4 KiB datagrams with the pre-encoded header and demand-paged rx_buf_.
+        std::vector<uint8_t> jumbo(5000), echo(5000);
+        for (size_t i = 0; i < jumbo.size(); ++i) jumbo[i] = static_cast<uint8_t>(i * 29 + 7);
+        assert(stream->write(jumbo.data(), jumbo.size()) == jumbo.size());
+        size_t got = stream->read(echo.data(), echo.size());
+        assert(got == jumbo.size() && echo == jumbo);
     }
 
     // Restore the fake destination for routing while preserving its client-side

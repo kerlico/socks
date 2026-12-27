@@ -33,7 +33,7 @@ public:
         assert(stop_.open());
         thread_ = std::thread([this] {
             while (stop_.wait_readable(fd_) == 1) {
-                uint8_t buffer[2048];
+                uint8_t buffer[8192];
                 sockaddr_in from{};
                 socklen_t length = sizeof(from);
                 ssize_t n = ::recvfrom(fd_, buffer, sizeof(buffer), MSG_DONTWAIT,
@@ -236,7 +236,7 @@ int main() {
         ++bytes;
     }
     auto expect = [&](const std::vector<uint8_t>& data) {
-        uint8_t result[2048];
+        uint8_t result[8192];
         assert(::recv(udp, result, sizeof(result), 0) == ssize_t(data.size()));
         assert(std::memcmp(result, data.data(), data.size()) == 0);
     };
@@ -251,6 +251,19 @@ int main() {
             bytes += length;
         }
     }
+    // A domain that looks like an IP keeps its original wire address. A
+    // datagram above the fast receive size can appear anywhere in a batch.
+    std::vector<uint8_t> domain{0, 0, 0, 3, 9, '1', '2', '7', '.', '0', '.', '0', '.', '1',
+                                uint8_t(echo_port >> 8), uint8_t(echo_port)};
+    burst.clear();
+    for (size_t n : {0, 1, 4096, 2048, 0, 2049}) {
+        auto raw = domain;
+        raw.resize(raw.size() + n, uint8_t(n + 1));
+        send_packet(udp, raw);
+        burst.push_back(std::move(raw));
+        bytes += n;
+    }
+    for (const auto& data : burst) expect(data);
     // Successful sends count application payload only, once in each direction.
     for (const auto* direction : {"uplink", "downlink"}) {
         for (const auto* prefix : {"user>>>socks", "inbound>>>udp-node", "outbound>>>native-v4"}) {
@@ -264,6 +277,31 @@ int main() {
 
     ::close(udp);
     ::close(control);
+
+    // Regression: close UDP associations abruptly while target dispatch and
+    // replies are still in flight (exercises AssocSignal lifetime decoupling).
+    for (int round = 0; round < 16; ++round) {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(c >= 0 && ::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(send_all(c, hello, sizeof(hello)));
+        assert(recv_exact(c, method, 2) && method[1] == 0);
+        assert(send_all(c, request, sizeof(request)));
+        assert(recv_exact(c, reply, 10) && reply[1] == 0);
+        sockaddr_in r{};
+        r.sin_family = AF_INET;
+        r.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        r.sin_port = htons((uint16_t(reply[8]) << 8) | reply[9]);
+        int u = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(u >= 0);
+        const uint8_t d[] = {uint8_t(round)};
+        auto w1 = socks_wire::wrap_udp_header("127.0.0.1", echo_port, d, 1);
+        auto w2 = socks_wire::wrap_udp_header("127.0.0.1", second_port, d, 1);
+        (void)::sendto(u, w1->data(), w1->size(), 0, reinterpret_cast<sockaddr*>(&r), sizeof(r));
+        (void)::sendto(u, w2->data(), w2->size(), 0, reinterpret_cast<sockaddr*>(&r), sizeof(r));
+        ::close(c);
+        ::close(u);
+    }
+
     std::printf("socks udp associate end-to-end test ok\n");
     return 0;
 }
