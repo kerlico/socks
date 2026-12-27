@@ -92,12 +92,13 @@ bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
 class UdpTargetStream final : public InboundStream, public SocksRelayReactor::Flow,
                               public std::enable_shared_from_this<UdpTargetStream> {
 public:
-    UdpTargetStream(SocksRelayReactor::Shard& shard, const void* owner, int relay,
-                    const sockaddr_storage& client, socklen_t client_len,
+    UdpTargetStream(SocksRelayReactor::Shard& shard, const void* owner, const void* group,
+                    int relay, const sockaddr_storage& client, socklen_t client_len,
                     std::atomic<int64_t>& activity, const std::atomic<bool>& stopping,
                     const uint8_t* wire, size_t length)
-        : shard_(shard), owner_(owner), relay_(relay), client_(client), client_len_(client_len),
-          activity_(activity), stopping_(stopping), header_size_(length) {
+        : shard_(shard), owner_(owner), group_(group), relay_(relay), client_(client),
+          client_len_(client_len), activity_(activity), stopping_(stopping),
+          header_size_(length) {
         std::memcpy(header_, wire, length);
     }
     ~UdpTargetStream() override {
@@ -179,7 +180,7 @@ public:
         queued_bytes_ = 0;
         // Shutdown takes this same lock before posting the owner barrier.
         native_fd_.store(fd, std::memory_order_release);
-        shard_.add(owner_, fd, shared_from_this());
+        shard_.add(owner_, fd, shared_from_this(), group_);
         return true;
     }
 
@@ -208,7 +209,8 @@ public:
         return true;
     }
     bool expired(int64_t now) const override {
-        return closed() || now - last_active_.load(std::memory_order_relaxed) >= idle_timeout_;
+        return closed() || stopping_.load(std::memory_order_relaxed) ||
+               now - last_active_.load(std::memory_order_relaxed) >= idle_timeout_;
     }
     void retire() override { native_fd_.store(kClosed, std::memory_order_release); }
     void abort() override {
@@ -241,6 +243,7 @@ private:
     static constexpr int kPending = -1, kClosed = -2;
     SocksRelayReactor::Shard& shard_;
     const void* owner_;
+    const void* group_;
     const int relay_;
     const sockaddr_storage client_;
     const socklen_t client_len_;
@@ -262,10 +265,17 @@ private:
 
 struct UdpAssociate::State {
     int relay_fd{-1};
+    int control_fd{-1};
+    const void* owner{nullptr};
+    std::string email;
+    std::string node_tag;
+    Outbound* outbound{nullptr};
+    Stats* stats{nullptr};
     StopPipe stop;
     SocksRelayReactor::Shard* shard{};
     std::atomic<bool> stopping{false};
     std::atomic<int64_t> last_activity_sec{SocksRelayReactor::now_sec()};
+    std::atomic<int64_t> last_control_sec{SocksRelayReactor::now_sec()};
     sockaddr_storage control_peer{};
     bool has_control_peer{false};
     sockaddr_storage client{};
@@ -274,6 +284,25 @@ struct UdpAssociate::State {
     std::array<UdpTargetStream*, 4> mru{};
     size_t next_slot{};
     std::unique_ptr<CompactWorkerPool> dials;
+    int64_t last_reap_sec{0};
+
+    ~State() { shutdown_all(); }
+
+    void shutdown_all() {
+        stopping.store(true);
+        targets.for_each([](auto, auto& stream) { stream->abort(); });
+        dials.reset();
+        targets.clear();
+        for (auto& ptr : mru) ptr = nullptr;
+        if (relay_fd >= 0) {
+            ::close(relay_fd);
+            relay_fd = -1;
+        }
+        if (control_fd >= 0) {
+            ::close(control_fd);
+            control_fd = -1;
+        }
+    }
 
     void erase(std::string_view key) {
         for (auto& ptr : mru) if (ptr && ptr->key() == key) ptr = nullptr;
@@ -287,64 +316,170 @@ struct UdpAssociate::State {
         for (auto key : closed) erase(key);
         if (dials && dials->inflight_tasks() == 0) dials.reset();
     }
+    void process(const uint8_t* buffer, size_t n, const sockaddr_storage& from,
+                 socklen_t from_length, int64_t now) {
+        if (client_len ? !same_sockaddr(client, from)
+                       : has_control_peer && !same_ip(control_peer, from)) return;
+        auto offset = socks_wire::udp_payload_offset(buffer, n);
+        if (!offset || !(buffer[*offset - 2] | buffer[*offset - 1])) return;
+        if (!client_len) {
+            client = from;
+            client_len = from_length;
+        }
+        last_activity_sec.store(now, std::memory_order_relaxed);
+        std::string_view key(reinterpret_cast<const char*>(buffer + 3), *offset - 3);
+        auto* payload = buffer + *offset;
+        size_t length = n - *offset;
+        UdpTargetStream* hit = nullptr;
+        for (auto* ptr : mru) {
+            if (ptr && ptr->key() == key) { hit = ptr; break; }
+        }
+        if (!hit) {
+            if (auto* ptr = targets.find(key)) {
+                hit = ptr->get();
+                mru[next_slot++ % mru.size()] = hit;
+            }
+        }
+        if (hit) {
+            if (hit->push(payload, length, now)) return;
+            erase(key);
+        }
+        if (targets.size() >= kMaxUdpTargets) {
+            reap();
+            if (targets.size() >= kMaxUdpTargets) return;
+        }
+        auto header = parse_udp_header(buffer, n);
+        if (!header) return;
+        const void* eff_owner = owner ? owner : this;
+        auto stream = std::make_shared<UdpTargetStream>(*shard, eff_owner, this, relay_fd, client,
+            client_len, last_activity_sec, stopping, buffer, *offset);
+        stream->push(payload, length, now);
+        Handoff flow{node_tag, email, Destination{header->host, header->port, Transport::Udp}, stream};
+        try {
+            targets.try_emplace(stream->key(), stream);
+            socks_before_thread_start();
+            // Bound concurrent dispatches by the association target limit.
+            // Blocking landing streams must not starve native dials.
+            if (!dials) dials = std::make_unique<CompactWorkerPool>(kMaxUdpTargets);
+            dials->submit([stream, flow = std::move(flow), ob = outbound, st = stats,
+                           &stop_flag = stopping]() mutable {
+                if (!stop_flag && !stream->closed())
+                    ob->dispatch(std::move(flow), {}, OutboundChoice::Default, *st, std::nullopt);
+                stream->dispatch_done();
+            });
+            mru[next_slot++ % mru.size()] = stream.get();
+        } catch (...) {
+            stream->abort();
+            erase(key);
+        }
+    }
+
+    struct RelayFlow final : public SocksRelayReactor::Flow {
+        explicit RelayFlow(std::shared_ptr<State> state) : state_(std::move(state)) {}
+        bool retires_group() const override { return true; }
+        bool receive(int64_t available, int64_t now, AlignedRawBuf& scratch) override {
+            auto& s = *state_;
+            if (s.stopping) return false;
+#ifdef __linux__
+            (void)available;
+            constexpr size_t small = 2048, tail = 65535 - small;
+            if (!slab_) {
+                slab_ = std::make_unique<AlignedRawBuf>(kBatch * small);
+                overflow_ = std::make_unique<AlignedRawBuf>(kBatch * tail);
+            }
+            sockaddr_storage peers[kBatch];
+            mmsghdr msgs[kBatch];
+            iovec iov[kBatch][2];
+            for (size_t i = 0; i < kBatch; ++i) {
+                iov[i][0] = {slab_->data() + i * small, small};
+                iov[i][1] = {overflow_->data() + i * tail, tail};
+                msgs[i].msg_hdr.msg_name = &peers[i];
+                msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+                msgs[i].msg_hdr.msg_iov = iov[i];
+                msgs[i].msg_hdr.msg_iovlen = 2;
+                msgs[i].msg_hdr.msg_control = nullptr;
+                msgs[i].msg_hdr.msg_controllen = 0;
+                msgs[i].msg_hdr.msg_flags = 0;
+            }
+            scratch.ensure_capacity(65535);
+            int count = ::recvmmsg(s.relay_fd, msgs, kBatch, MSG_DONTWAIT, nullptr);
+            if (count < 0) return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+            for (int i = 0; i < count; ++i) {
+                auto* data = slab_->data() + i * small;
+                if (msgs[i].msg_len > small) {
+                    std::memcpy(scratch.data(), data, small);
+                    std::memcpy(scratch.data() + small, overflow_->data() + i * tail,
+                                msgs[i].msg_len - small);
+                    data = scratch.data();
+                }
+                s.process(data, msgs[i].msg_len, peers[i], msgs[i].msg_hdr.msg_namelen, now);
+            }
+            return true;
+#else
+            scratch.ensure_capacity(65535);
+            uint8_t* buffer = scratch.data();
+            for (size_t i = 0; i < kBatch; ++i) {
+                sockaddr_storage from;
+                socklen_t len = sizeof(from);
+                auto n = ::recvfrom(s.relay_fd, buffer, 65535, MSG_DONTWAIT,
+                                    reinterpret_cast<sockaddr*>(&from), &len);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return errno == EAGAIN || errno == EWOULDBLOCK;
+                }
+                s.process(buffer, size_t(n), from, len, now);
+                if (available >= 0 && (available -= n) <= 0) break;
+            }
+            return true;
+#endif
+        }
+        bool expired(int64_t now) const override {
+            auto& s = *state_;
+            if (s.stopping) return true;
+            if (now != s.last_reap_sec) {
+                s.reap();
+                s.last_reap_sec = now;
+            }
+            return s.control_fd >= 0 &&
+                   now - std::max(s.last_control_sec.load(std::memory_order_relaxed),
+                                  s.last_activity_sec.load(std::memory_order_relaxed)) >=
+                       kUdpTargetIdleTimeout;
+        }
+        void retire() override {
+            state_->stopping.store(true);
+            state_->targets.for_each([](auto, auto& stream) { stream->abort(); });
+        }
+    private:
+        std::shared_ptr<State> state_;
+#ifdef __linux__
+        std::unique_ptr<AlignedRawBuf> slab_;
+        std::unique_ptr<AlignedRawBuf> overflow_;
+#endif
+    };
+
+    struct ControlFlow final : public SocksRelayReactor::Flow {
+        explicit ControlFlow(std::shared_ptr<State> state) : state_(std::move(state)) {}
+        bool retires_group() const override { return true; }
+        bool receive(int64_t, int64_t now, AlignedRawBuf&) override {
+            uint8_t discard[128];
+            auto n = ::recv(state_->control_fd, discard, sizeof(discard), MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
+            if (n <= 0) return false;
+            state_->last_control_sec.store(now, std::memory_order_relaxed);
+            return true;
+        }
+        bool expired(int64_t) const override { return state_->stopping; }
+        void retire() override { state_->stopping.store(true); }
+    private:
+        std::shared_ptr<State> state_;
+    };
 };
 
 void UdpAssociate::receive_loop() {
     auto& s = *state_;
     auto process = [&](const uint8_t* buffer, size_t n, const sockaddr_storage& from,
                        socklen_t from_length, int64_t now) {
-        if (s.client_len ? !same_sockaddr(s.client, from)
-                         : s.has_control_peer && !same_ip(s.control_peer, from)) return;
-        auto offset = socks_wire::udp_payload_offset(buffer, n);
-        if (!offset || !(buffer[*offset - 2] | buffer[*offset - 1])) return;
-        if (!s.client_len) {
-            s.client = from;
-            s.client_len = from_length;
-        }
-        s.last_activity_sec.store(now, std::memory_order_relaxed);
-        std::string_view key(reinterpret_cast<const char*>(buffer + 3), *offset - 3);
-        auto* payload = buffer + *offset;
-        size_t length = n - *offset;
-        UdpTargetStream* hit = nullptr;
-        for (auto* ptr : s.mru) {
-            if (ptr && ptr->key() == key) { hit = ptr; break; }
-        }
-        if (!hit) {
-            if (auto* ptr = s.targets.find(key)) {
-                hit = ptr->get();
-                s.mru[s.next_slot++ % s.mru.size()] = hit;
-            }
-        }
-        if (hit) {
-            if (hit->push(payload, length, now)) return;
-            s.erase(key);
-        }
-        if (s.targets.size() >= kMaxUdpTargets) {
-            s.reap();
-            if (s.targets.size() >= kMaxUdpTargets) return;
-        }
-        auto header = parse_udp_header(buffer, n);
-        if (!header) return;
-        auto stream = std::make_shared<UdpTargetStream>(*s.shard, &s, s.relay_fd, s.client,
-            s.client_len, s.last_activity_sec, s.stopping, buffer, *offset);
-        stream->push(payload, length, now);
-        Handoff flow{node_tag_, email_, Destination{header->host, header->port, Transport::Udp}, stream};
-        try {
-            s.targets.try_emplace(stream->key(), stream);
-            socks_before_thread_start();
-            // Bound concurrent dispatches by the association target limit.
-            // Blocking landing streams must not starve native dials.
-            if (!s.dials) s.dials = std::make_unique<CompactWorkerPool>(kMaxUdpTargets);
-            s.dials->submit([this, stream, flow = std::move(flow)]() mutable {
-                if (!state_->stopping && !stream->closed())
-                    outbound_.dispatch(std::move(flow), {}, OutboundChoice::Default, stats_, std::nullopt);
-                stream->dispatch_done();
-            });
-            s.mru[s.next_slot++ % s.mru.size()] = stream.get();
-        } catch (...) {
-            stream->abort();
-            s.erase(key);
-        }
+        s.process(buffer, n, from, from_length, now);
     };
 
 #ifdef __linux__
@@ -424,18 +559,51 @@ UdpAssociate::UdpAssociate(int control_fd, std::string email, Outbound& outbound
       node_tag_(std::move(node_tag)),
       outbound_(outbound),
       stats_(stats),
-      state_(std::make_unique<State>()) {}
+      state_(std::make_unique<State>()) {
+    state_->email = email_;
+    state_->node_tag = node_tag_;
+    state_->outbound = &outbound_;
+    state_->stats = &stats_;
+}
 
 UdpAssociate::~UdpAssociate() {
+    if (!state_) {
+        if (control_fd_ >= 0) ::close(control_fd_);
+        return;
+    }
     state_->stopping.store(true);
     state_->stop.signal();
     if (receiver_.joinable()) receiver_.join();
     state_->targets.for_each([](auto, auto& stream) { stream->abort(); });
     if (state_->shard) state_->shard->close_owner_sync(state_.get());
-    state_->dials.reset();
-    state_->targets.clear();
-    if (state_->relay_fd >= 0) ::close(state_->relay_fd);
+    state_->shutdown_all();
     if (control_fd_ >= 0) ::close(control_fd_);
+}
+
+bool UdpAssociate::attach_to_reactor(const void* owner,
+                                     const std::shared_ptr<SocksRelayReactor>& reactor) {
+    if (!state_ || state_->relay_fd < 0 || !reactor) return false;
+    state_->owner = owner;
+    state_->control_fd = control_fd_;
+    state_->shard = &reactor->shard(state_.get());
+    state_->last_control_sec.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
+    std::shared_ptr<State> shared(state_.release());
+    auto relay_flow = std::make_shared<State::RelayFlow>(shared);
+    std::shared_ptr<SocksRelayReactor::Flow> ctrl_flow;
+    if (shared->control_fd >= 0) {
+        if (!SocksRelayReactor::nonblocking(shared->control_fd)) {
+            control_fd_ = -1;
+            return false;
+        }
+        ctrl_flow = std::make_shared<State::ControlFlow>(shared);
+    }
+    if (!shared->shard->add_group_sync(owner, shared.get(), shared->relay_fd, relay_flow,
+                                       shared->control_fd, ctrl_flow)) {
+        control_fd_ = -1;
+        return false;
+    }
+    control_fd_ = -1;
+    return true;
 }
 
 int64_t UdpAssociate::last_activity_steady_sec() const noexcept {
@@ -461,16 +629,18 @@ uint16_t UdpAssociate::relay_port() const {
 bool UdpAssociate::start_receiver(int fd, bool threaded) {
     set_buffer(fd, SO_RCVBUF, 4 << 20);
     set_buffer(fd, SO_SNDBUF, 1 << 20);
-    if (!SocksRelayReactor::nonblocking(fd) || !state_->stop.open()) {
+    if (!SocksRelayReactor::nonblocking(fd) || (threaded && !state_->stop.open())) {
         ::close(fd);
         return false;
     }
     state_->relay_fd = fd;
     try {
-        socks_before_thread_start();
-        reactor_ = SocksRelayReactor::acquire();
-        state_->shard = &reactor_->shard(state_.get());
-        if (threaded) receiver_ = std::thread([this]() { receive_loop(); });
+        if (threaded) {
+            socks_before_thread_start();
+            reactor_ = SocksRelayReactor::acquire();
+            state_->shard = &reactor_->shard(state_.get());
+            receiver_ = std::thread([this]() { receive_loop(); });
+        }
     } catch (...) {
         state_->shard = nullptr;
         reactor_.reset();

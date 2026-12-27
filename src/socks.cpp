@@ -759,10 +759,8 @@ void SocksInbound::handle_associate(int fd, const std::string& email,
     }
 
     write_reply(fd, 0, local_host, association.relay_port());
-
-    // The control worker now also receives UDP and observes the stop pipe.
-    association.receive_loop();
     untrack_fd(fd);
+    association.attach_to_reactor(this, reactor_);
 }
 
 LandFn make_socks_landing(SocksLandingConfig config) {

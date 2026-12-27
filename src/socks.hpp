@@ -67,6 +67,7 @@ private:
     struct State;
     bool bind_relay(const std::string& host, bool threaded);
     bool start_receiver(int fd, bool threaded);
+    bool attach_to_reactor(const void* owner, const std::shared_ptr<SocksRelayReactor>& reactor);
     void receive_loop();
     int control_fd_;
     std::string email_;

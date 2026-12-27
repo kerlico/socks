@@ -38,6 +38,7 @@ public:
         virtual bool receive(int64_t available, int64_t now, AlignedRawBuf& scratch) = 0;
         virtual bool expired(int64_t now) const = 0;
         virtual void retire() = 0;
+        virtual bool retires_group() const { return false; }
     };
 
     static std::shared_ptr<SocksRelayReactor> acquire() {
@@ -83,20 +84,58 @@ public:
             close_poll();
         }
 
-        void add(const void* owner, int fd, std::shared_ptr<Flow> flow) {
-            post([this, owner, fd, flow = std::move(flow)] {
+        void add(const void* owner, int fd, std::shared_ptr<Flow> flow,
+                 const void* group = nullptr) {
+            post([this, owner, group, fd, flow = std::move(flow)] {
+                if (flow->expired(now_sec())) {
+                    flow->retire();
+                    return;
+                }
                 const uint64_t id = next_++;
                 if (watch(fd, id << 1, 0, SocksTcpPair::Read))
-                    entries_.try_emplace(id, Entry{owner, fd, flow, {}, {SocksTcpPair::Read, 0}});
+                    entries_.try_emplace(id, Entry{owner, group, fd, flow, {}, {SocksTcpPair::Read, 0}});
                 else flow->retire();
             });
+        }
+        bool add_group_sync(const void* owner, const void* group,
+                            int relay_fd, std::shared_ptr<Flow> relay_flow,
+                            int control_fd, std::shared_ptr<Flow> control_flow) {
+            std::mutex done_mu;
+            std::condition_variable done_cv;
+            bool done = false;
+            bool ok = false;
+            post([&] {
+                const uint64_t rid = next_++;
+                const uint64_t cid = next_++;
+                if (watch(relay_fd, rid << 1, 0, SocksTcpPair::Read)) {
+                    entries_.try_emplace(
+                        rid, Entry{owner, group, relay_fd, relay_flow, {}, {SocksTcpPair::Read, 0}});
+                    if (control_fd < 0 || watch(control_fd, cid << 1, 0, SocksTcpPair::Read)) {
+                        if (control_fd >= 0) {
+                            entries_.try_emplace(
+                                cid, Entry{owner, group, control_fd, control_flow, {},
+                                           {SocksTcpPair::Read, 0}});
+                        }
+                        ok = true;
+                    } else {
+                        watch(relay_fd, rid << 1, SocksTcpPair::Read, 0);
+                        entries_.erase(rid);
+                    }
+                }
+                std::lock_guard lock(done_mu);
+                done = true;
+                done_cv.notify_all();
+            });
+            std::unique_lock lock(done_mu);
+            done_cv.wait(lock, [&] { return done; });
+            return ok;
         }
         void add_tcp(const void* owner, std::shared_ptr<SocksTcpPair> pair) {
             post([this, owner, pair = std::move(pair)] {
                 const uint64_t id = next_++;
                 if (!tcp_) tcp_ = std::make_unique<SocksTcpResources>();
                 if (!pair->start(now_sec(), *tcp_)) return;
-                auto [entry, inserted] = entries_.try_emplace(id, Entry{owner, -1, {}, pair, {}});
+                auto [entry, inserted] = entries_.try_emplace(id, Entry{owner, nullptr, -1, {}, pair, {0, 0}});
                 if (!update(id, *entry)) retire(id, *entry);
             });
         }
@@ -105,6 +144,18 @@ public:
             std::condition_variable done_cv;
             bool done = false;
             post([&] {
+                prune(owner, 0);
+                // A dial worker joined by State::dials.reset() during the first
+                // prune may have posted a late add() right before exiting.
+                std::vector<std::function<void()>> late;
+                {
+                    std::lock_guard lock(mu_);
+                    late.swap(pending_);
+                }
+                for (auto& task : late) {
+                    task();
+                    task = {};
+                }
                 prune(owner, 0);
                 std::lock_guard lock(done_mu);
                 done = true;
@@ -117,6 +168,7 @@ public:
     private:
         struct Entry {
             const void* owner;
+            const void* group;
             int fd;
             std::shared_ptr<Flow> flow;
             std::shared_ptr<SocksTcpPair> tcp;
@@ -190,16 +242,33 @@ public:
             }
             entries_.erase(id);
         }
+        void prune_group(const void* group) {
+            SmallVec<uint64_t, 32> remove;
+            entries_.for_each([&](uint64_t id, Entry& e) {
+                if (e.group == group) remove.push_back(id);
+            });
+            for (auto id : remove) {
+                if (auto* e = entries_.find(id)) retire(id, *e);
+            }
+        }
         void prune(const void* owner, int64_t now) {
             SmallVec<uint64_t, 32> remove;
+            SmallVec<const void*, 8> groups;
             entries_.for_each([&](uint64_t id, Entry& e) {
                 if (owner) {
                     if (owner == e.owner) remove.push_back(id);
                 } else if (e.tcp ? !e.tcp->tick(now) || !update(id, e) : e.flow->expired(now)) {
-                    remove.push_back(id);
+                    if (!e.tcp && e.group && e.flow->retires_group()) {
+                        groups.push_back(e.group);
+                    } else {
+                        remove.push_back(id);
+                    }
                 }
             });
-            for (auto id : remove) retire(id, *entries_.find(id));
+            for (auto id : remove) {
+                if (auto* e = entries_.find(id)) retire(id, *e);
+            }
+            for (const void* g : groups) prune_group(g);
         }
         void run() {
 #ifdef __linux__
@@ -242,7 +311,13 @@ public:
                         bool ok = entry->tcp ?
                             entry->tcp->ready(token & 1, mask, available, now, scratch_, *tcp_) &&
                                 update(id, *entry) : entry->flow->receive(available, now, scratch_);
-                        if (!ok) retire(id, *entry);
+                        if (!ok) {
+                            if (!entry->tcp && entry->group && entry->flow->retires_group()) {
+                                prune_group(entry->group);
+                            } else {
+                                retire(id, *entry);
+                            }
+                        }
                         continue;
                     }
                     char buf[128];
@@ -266,12 +341,15 @@ public:
     };
 
     void close_owner_sync(const void* owner) {
-        Shard* current;
+        std::array<Shard*, 4> active{};
+        size_t count = 0;
         {
             std::lock_guard lock(mu_);
-            current = shards_[(reinterpret_cast<uintptr_t>(owner) >> 6) % shards_.size()].get();
+            for (auto& s : shards_) {
+                if (s) active[count++] = s.get();
+            }
         }
-        if (current) current->close_owner_sync(owner);
+        for (size_t i = 0; i < count; ++i) active[i]->close_owner_sync(owner);
     }
     Shard& shard(const void* owner) {
         std::lock_guard lock(mu_);
