@@ -1,5 +1,6 @@
 #pragma once
 
+#include "socks_tcp.hpp"
 #include "kerlico/core/fast_containers.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -9,6 +10,7 @@
 #include <system_error>
 #include <unistd.h>
 #ifdef __linux__
+#include <signal.h>
 #include <sys/epoll.h>
 #else
 #include <sys/event.h>
@@ -66,7 +68,7 @@ public:
 #endif
             try {
                 if (poll_ < 0 || ::pipe(wake_) || !nonblocking(wake_[0]) ||
-                    !nonblocking(wake_[1]) || !watch(wake_[0], 0, true)) {
+                    !nonblocking(wake_[1]) || !watch(wake_[0], 0, 0, SocksTcpPair::Read)) {
                     throw std::system_error(errno, std::generic_category());
                 }
                 thread_ = CompactThread([this] { run(); });
@@ -84,8 +86,18 @@ public:
         void add(const void* owner, int fd, std::shared_ptr<Flow> flow) {
             post([this, owner, fd, flow = std::move(flow)] {
                 const uint64_t id = next_++;
-                if (watch(fd, id, true)) entries_.try_emplace(id, Entry{owner, fd, flow});
+                if (watch(fd, id << 1, 0, SocksTcpPair::Read))
+                    entries_.try_emplace(id, Entry{owner, fd, flow, {}, {SocksTcpPair::Read, 0}});
                 else flow->retire();
+            });
+        }
+        void add_tcp(const void* owner, std::shared_ptr<SocksTcpPair> pair) {
+            post([this, owner, pair = std::move(pair)] {
+                const uint64_t id = next_++;
+                if (!tcp_) tcp_ = std::make_unique<SocksTcpResources>();
+                if (!pair->start(now_sec(), *tcp_)) return;
+                auto [entry, inserted] = entries_.try_emplace(id, Entry{owner, -1, {}, pair, {}});
+                if (!update(id, *entry)) retire(id, *entry);
             });
         }
         void close_owner_sync(const void* owner) {
@@ -107,11 +119,14 @@ public:
             const void* owner;
             int fd;
             std::shared_ptr<Flow> flow;
+            std::shared_ptr<SocksTcpPair> tcp;
+            int masks[2];
         };
         int poll_{-1}, wake_[2]{-1, -1};
         CompactThread thread_;
         std::mutex mu_;
         std::vector<std::function<void()>> pending_;
+        std::unique_ptr<SocksTcpResources> tcp_;
         FlatHashMap<uint64_t, Entry> entries_;
         uint64_t next_{1};
         AlignedRawBuf scratch_;
@@ -127,38 +142,73 @@ public:
                 while (::write(wake_[1], "x", 1) < 0 && errno == EINTR) {}
             }
         }
-        bool watch(int fd, uint64_t id, bool add) {
+        bool watch(int fd, uint64_t token, int old_mask, int mask) {
+            if (mask == old_mask) return true;
             int rc;
 #ifdef __linux__
             epoll_event ev{};
-            ev.data.u64 = id;
-            ev.events = EPOLLIN;
+            ev.data.u64 = token;
+            if (mask & SocksTcpPair::Read) ev.events |= EPOLLIN | EPOLLRDHUP;
+            if (mask & SocksTcpPair::Write) ev.events |= EPOLLOUT;
+            if (mask & SocksTcpPair::Closed) ev.events |= EPOLLRDHUP;
+            int op = !mask ? EPOLL_CTL_DEL : old_mask ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
             do {
-                rc = ::epoll_ctl(poll_, add ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, fd, &ev);
+                rc = ::epoll_ctl(poll_, op, fd, &ev);
             } while (rc < 0 && errno == EINTR);
 #else
-            struct kevent change;
-            EV_SET(&change, fd, EVFILT_READ, add ? EV_ADD : EV_DELETE, 0, 0,
-                   reinterpret_cast<void*>(id));
+            struct kevent changes[2];
+            int n = 0;
+            for (int bit : {SocksTcpPair::Read, SocksTcpPair::Write}) {
+                if ((old_mask ^ mask) & bit) {
+                    EV_SET(&changes[n], fd, bit == SocksTcpPair::Read ? EVFILT_READ : EVFILT_WRITE,
+                           mask & bit ? EV_ADD : EV_DELETE, 0, 0, reinterpret_cast<void*>(token));
+                    ++n;
+                }
+            }
             do {
-                rc = ::kevent(poll_, &change, 1, nullptr, 0, nullptr);
+                rc = ::kevent(poll_, changes, n, nullptr, 0, nullptr);
             } while (rc < 0 && errno == EINTR);
 #endif
             return rc == 0;
         }
+        bool update(uint64_t id, Entry& entry) {
+            for (int side : {0, 1}) {
+                int next = entry.tcp->interest(side);
+                if (next == entry.masks[side]) continue;
+                if (!watch(entry.tcp->fd(side), (id << 1) | side, entry.masks[side], next)) return false;
+                entry.masks[side] = next;
+            }
+            return true;
+        }
         void retire(uint64_t id, Entry& entry) {
-            watch(entry.fd, id, false);
-            entry.flow->retire();
+            if (entry.tcp) {
+                for (int side : {0, 1})
+                    watch(entry.tcp->fd(side), (id << 1) | side, entry.masks[side], 0);
+            } else {
+                watch(entry.fd, id << 1, entry.masks[0], 0);
+                entry.flow->retire();
+            }
             entries_.erase(id);
         }
         void prune(const void* owner, int64_t now) {
             SmallVec<uint64_t, 32> remove;
-            entries_.for_each([&](uint64_t id, const Entry& e) {
-                if (owner ? owner == e.owner : e.flow->expired(now)) remove.push_back(id);
+            entries_.for_each([&](uint64_t id, Entry& e) {
+                if (owner) {
+                    if (owner == e.owner) remove.push_back(id);
+                } else if (e.tcp ? !e.tcp->tick(now) || !update(id, e) : e.flow->expired(now)) {
+                    remove.push_back(id);
+                }
             });
             for (auto id : remove) retire(id, *entries_.find(id));
         }
         void run() {
+#ifdef __linux__
+            // splice cannot specify MSG_NOSIGNAL on a closing destination.
+            sigset_t sig;
+            ::sigemptyset(&sig);
+            ::sigaddset(&sig, SIGPIPE);
+            ::pthread_sigmask(SIG_BLOCK, &sig, nullptr);
+#endif
             std::vector<std::function<void()>> work;
             int64_t last_check = 0;
             while (!stopping_) {
@@ -173,16 +223,26 @@ public:
                 const auto now = now_sec();
                 for (int i = 0; i < count; ++i) {
 #ifdef __linux__
-                    auto id = events[i].data.u64;
+                    auto token = events[i].data.u64;
+                    auto flags = events[i].events;
+                    int mask = (flags & EPOLLIN ? SocksTcpPair::Read : 0) |
+                               (flags & EPOLLOUT ? SocksTcpPair::Write : 0) |
+                               (flags & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) ? SocksTcpPair::Closed : 0);
                     int64_t available = -1;
 #else
-                    auto id = reinterpret_cast<uintptr_t>(events[i].udata);
+                    auto token = reinterpret_cast<uintptr_t>(events[i].udata);
+                    int mask = events[i].filter == EVFILT_READ ? SocksTcpPair::Read : SocksTcpPair::Write;
                     int64_t available = events[i].data;
 #endif
-                    if (id) {
+                    if (token) {
                         // Tokens distinguish stale notifications after descriptor reuse.
+                        auto id = token >> 1;
                         auto* entry = entries_.find(id);
-                        if (entry && !entry->flow->receive(available, now, scratch_)) retire(id, *entry);
+                        if (!entry) continue;
+                        bool ok = entry->tcp ?
+                            entry->tcp->ready(token & 1, mask, available, now, scratch_, *tcp_) &&
+                                update(id, *entry) : entry->flow->receive(available, now, scratch_);
+                        if (!ok) retire(id, *entry);
                         continue;
                     }
                     char buf[128];
@@ -205,6 +265,14 @@ public:
         }
     };
 
+    void close_owner_sync(const void* owner) {
+        Shard* current;
+        {
+            std::lock_guard lock(mu_);
+            current = shards_[(reinterpret_cast<uintptr_t>(owner) >> 6) % shards_.size()].get();
+        }
+        if (current) current->close_owner_sync(owner);
+    }
     Shard& shard(const void* owner) {
         std::lock_guard lock(mu_);
         auto& ptr = shards_[(reinterpret_cast<uintptr_t>(owner) >> 6) % shards_.size()];

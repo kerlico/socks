@@ -1,4 +1,5 @@
 #include "socks.hpp"
+#include "socks_wire.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
@@ -137,6 +138,44 @@ int main() {
     assert(std::memcmp(reply, payload, n) == 0);
 
     assert(client.receive(reply, sizeof(reply)) == 0);
+
+    // A slow client must receive the entire downlink before server FIN. The
+    // client may continue to write after the origin half-closes its send side.
+    {
+        int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(listener >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(addr);
+        assert(::bind(listener, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+        assert(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        assert(::listen(listener, 1) == 0);
+        SocksClient c(socks_port);
+        set_tcp_socket_timeouts(c.fd, 5000, 5000);
+        assert(c.greet_noauth() && c.connect_target(ntohs(addr.sin_port)));
+        int target = ::accept(listener, nullptr, nullptr);
+        assert(target >= 0);
+        set_tcp_socket_timeouts(target, 5000, 5000);
+        std::vector<uint8_t> bytes(2 * 1024 * 1024 + 117), received(bytes.size());
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 37 + (i >> 8));
+        std::thread writer([&] {
+            assert(socks_wire::write_all(target, bytes.data(), bytes.size()));
+            assert(::shutdown(target, SHUT_WR) == 0);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(socks_wire::read_exact(c.fd, received.data(), received.size()));
+        assert(received == bytes);
+        uint8_t last;
+        assert(::recv(c.fd, &last, 1, 0) == 0);
+        assert(c.send("x", 1));
+        assert(::shutdown(c.fd, SHUT_WR) == 0);
+        assert(::recv(target, &last, 1, 0) == 1 && last == 'x');
+        assert(::recv(target, &last, 1, 0) == 0);
+        writer.join();
+        ::close(target);
+        ::close(listener);
+    }
 
     // Regression 1: ATYP=0x03 domain containing embedded NUL byte must be rejected.
     {

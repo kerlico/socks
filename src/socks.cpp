@@ -65,9 +65,11 @@ void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port)
 
 /// The client's TCP control flow handed to the outbound module. The SOCKS
 /// reply is sent by report_connect once the dial result is known.
-class SocksTcpStream : public InboundStream {
+class SocksTcpStream : public InboundStream,
+                       public std::enable_shared_from_this<SocksTcpStream> {
 public:
-    explicit SocksTcpStream(int fd) : fd_(fd), peer_port_(0) {}
+    SocksTcpStream(int fd, SocksInbound* owner, SocksRelayReactor& reactor)
+        : owner_(owner), reactor_(reactor), fd_(fd), peer_port_(0) {}
 
     ~SocksTcpStream() override {
         if (fd_ >= 0) ::close(fd_);
@@ -82,7 +84,6 @@ public:
                 (local_host_.find(':') != std::string::npos) ? "::" : "0.0.0.0";
             write_reply(fd_, 3, zero_host, 0);
         }
-        replied_.store(true, std::memory_order_release);
     }
 
     bool needs_connect_reply_before_sniff() const override { return true; }
@@ -121,6 +122,10 @@ public:
         for (;;) {
             ssize_t n = ::recv(fd_, buffer, capacity, 0);
             if (n < 0 && errno == EINTR) continue;
+            auto now = SocksRelayReactor::now_sec();
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                now - last_active_.load(std::memory_order_relaxed) < 300) continue;
+            if (n > 0) last_active_.store(now, std::memory_order_relaxed);
             return n <= 0 ? 0 : static_cast<size_t>(n);
         }
     }
@@ -131,6 +136,7 @@ public:
             ssize_t n = ::send(fd_, data + done, length - done, send_flags());
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return done;
+            last_active_.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
             done += static_cast<size_t>(n);
         }
         return length;
@@ -144,10 +150,26 @@ public:
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
-    int splice_read_fd() const override { return fd_; }
+    int splice_read_fd() const override { return -1; }
+    int splice_write_fd() const override { return -1; }
 
-    int splice_write_fd() const override {
-        return replied_.load(std::memory_order_acquire) ? fd_ : -1;
+    bool try_adopt_native_tcp_fd(int target, const TrafficCounters& counters, int timeout,
+                                 const uint8_t* first, size_t length) override {
+        SocksRelayReactor::Shard* shard;
+        try {
+            shard = &reactor_.shard(owner_);
+        } catch (...) {
+            return false;
+        }
+        int flags = ::fcntl(fd_, F_GETFL);
+        if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+        if (!SocksRelayReactor::nonblocking(target)) {
+            ::fcntl(fd_, F_SETFL, flags);
+            return false;
+        }
+        shard->add_tcp(owner_, std::make_shared<SocksTcpPair>(fd_, target, shared_from_this(),
+                                                               counters, timeout, first, length));
+        return true;
     }
 
     void note_bound(const std::string& host, uint16_t port) {
@@ -156,11 +178,13 @@ public:
     }
 
 private:
+    SocksInbound* owner_;
+    SocksRelayReactor& reactor_;
+    std::atomic<int64_t> last_active_{SocksRelayReactor::now_sec()};
     int fd_;
     std::string local_host_{"0.0.0.0"};
     uint16_t peer_port_;
     std::atomic<bool> reply_started_{false};
-    std::atomic<bool> replied_{false};
 };
 
 // -------------------- SOCKS5 Landing Client Helpers -------------------------
@@ -503,6 +527,8 @@ SocksInbound::~SocksInbound() {
         ::shutdown(fd, SHUT_RDWR);
     }
     conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+    lock.unlock();
+    if (reactor_) reactor_->close_owner_sync(this);
 }
 
 void SocksInbound::untrack_fd(int fd) {
@@ -680,8 +706,8 @@ void SocksInbound::handle_connection(int fd) {
         ::close(fd);
         return;
     }
-    // Clear handshake receive timeout; Outbound enforces steady-state 300s idle reaping.
-    set_tcp_socket_timeouts(fd, 0, 300'000);
+    // Blocking landing reads periodically recheck the bidirectional idle limit.
+    set_tcp_socket_timeouts(fd, 30'000, 300'000);
     const auto& [host, port] = *address;
     const auto [local_host, local_port] = local_socket_endpoint(fd);
     (void)local_port;
@@ -711,7 +737,7 @@ void SocksInbound::handle_connection(int fd) {
 
 void SocksInbound::handle_connect(int fd, const Destination& destination,
                                   const std::string& email, const std::string& local_host) {
-    auto stream = std::make_shared<SocksTcpStream>(fd);
+    auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
 
