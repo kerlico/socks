@@ -111,6 +111,47 @@ inline std::string strip_brackets(const std::string& host) {
     return std::string(stripped);
 }
 
+inline bool parse_ip_sockaddr(const std::string& raw_ip, uint16_t port, sockaddr_storage& ss,
+                              socklen_t& ss_len, int& family) {
+    std::string ip = strip_brackets(raw_ip);
+    std::memset(&ss, 0, sizeof(ss));
+    in_addr v4{};
+    if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr = v4;
+        ss_len = sizeof(sockaddr_in);
+        family = AF_INET;
+        return true;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sin6->sin6_addr = v6;
+        ss_len = sizeof(sockaddr_in6);
+        family = AF_INET6;
+        return true;
+    }
+    return false;
+}
+
+inline bool is_unspecified_ip(const std::string& raw_host) {
+    std::string host = strip_brackets(raw_host);
+    if (host.empty()) return true;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        return v4.s_addr == htonl(INADDR_ANY);
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        return IN6_IS_ADDR_UNSPECIFIED(&v6);
+    }
+    return false;
+}
+
 inline bool read_exact(int fd, uint8_t* buffer, size_t length) {
     size_t done = 0;
     while (done < length) {

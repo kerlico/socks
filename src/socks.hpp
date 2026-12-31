@@ -128,9 +128,9 @@ private:
 struct SocksLandingConfig {
     std::string address;
     uint16_t port{};
-    std::string user;  // empty for no-auth
+    std::string user;  // Empty offers only noauth. Otherwise offer both methods.
     std::string pass;
-    std::shared_ptr<DnsResolver> dns;  // used only to resolve `address` if it is a domain
+    std::shared_ptr<DnsResolver> dns;  // Resolves the proxy and any domain in a UDP relay reply.
 };
 
 LandFn make_socks_landing(SocksLandingConfig config);

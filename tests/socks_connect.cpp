@@ -282,8 +282,7 @@ int main() {
             assert(sniff_rule_hits.load() == 1);
         }
 
-        // 2b. Server-first protocol (SSH banner): client sends nothing after CONNECT,
-        //     200ms sniff timeout falls through cleanly and server banner arrives!
+        // A silent client must receive the SSH banner after the 200 ms sniff timeout.
         {
             SocksClient c(sniff_socks_port);
             struct timeval tv{3, 0};

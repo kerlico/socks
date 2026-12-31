@@ -395,7 +395,7 @@ int main() {
                         reinterpret_cast<const sockaddr*>(&r), sizeof(r)) ==
                static_cast<ssize_t>(bad_pkt->size()));
         pollfd spfd{sink, POLLIN, 0};
-        assert(::poll(&spfd, 1, 40) == 0);  // unpinned port packet was dropped!
+        assert(::poll(&spfd, 1, 40) == 0);  // The pinned port excludes this sender.
 
         const uint8_t ok_tag = 0x42;
         auto ok_pkt = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &ok_tag, 1);
@@ -499,7 +499,7 @@ int main() {
                 auto bad_w = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &bad_b, 1);
                 (void)::sendto(unauth_udp, bad_w->data(), bad_w->size(), 0,
                                reinterpret_cast<const sockaddr*>(&wrelay), sizeof(wrelay));
-                assert(::poll(&spfd, 1, 40) == 0);  // dropped!
+                assert(::poll(&spfd, 1, 40) == 0);
 
                 // Now send from authorized source IP `alt_ip`: must forward cleanly.
                 int auth_udp = ::socket(AF_INET, SOCK_DGRAM, 0);

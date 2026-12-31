@@ -8,22 +8,18 @@
 #include <chrono>
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/time.h>
 
 namespace kerlico {
 
 namespace {
 
-using socks_wire::append_address;
 using socks_wire::encode_address_to;
-using socks_wire::format_udp_header;
+using socks_wire::is_unspecified_ip;
+using socks_wire::parse_ip_sockaddr;
 using socks_wire::kMaxEncodedAddressLen;
-using socks_wire::kMaxUdpHeaderLen;
 using socks_wire::read_address;
 using socks_wire::read_exact;
 using socks_wire::send_flags;
-using socks_wire::send_udp_datagram;
-using socks_wire::set_socket_nosigpipe;
 using socks_wire::strip_brackets;
 using socks_wire::write_all;
 
@@ -62,8 +58,8 @@ void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port)
     write_all(fd, reply, 3 + addr_len);
 }
 
-/// The client's TCP control flow handed to the outbound module. The SOCKS
-/// reply is sent by report_connect once the dial result is known.
+// Outbound may acknowledge CONNECT before sniffing. Only the first
+// report_connect call may write a reply, even if the subsequent dial fails.
 class SocksTcpStream : public InboundStream,
                        public std::enable_shared_from_this<SocksTcpStream> {
 public:
@@ -191,357 +187,6 @@ private:
     std::atomic<bool> aborted_{false};
 };
 
-// -------------------- SOCKS5 Landing Client Helpers -------------------------
-
-constexpr int kLandingTimeoutMs = 10'000;
-
-void set_socket_timeouts(int fd, int timeout_ms) {
-    struct timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-bool parse_ip_sockaddr(const std::string& raw_ip, uint16_t port, sockaddr_storage& ss,
-                       socklen_t& ss_len, int& family) {
-    std::string ip = strip_brackets(raw_ip);
-    std::memset(&ss, 0, sizeof(ss));
-    in_addr v4{};
-    if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
-        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(port);
-        sin->sin_addr = v4;
-        ss_len = sizeof(sockaddr_in);
-        family = AF_INET;
-        return true;
-    }
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = htons(port);
-        sin6->sin6_addr = v6;
-        ss_len = sizeof(sockaddr_in6);
-        family = AF_INET6;
-        return true;
-    }
-    return false;
-}
-
-bool is_unspecified_ip(const std::string& raw_host) {
-    std::string host = strip_brackets(raw_host);
-    if (host.empty()) return true;
-    in_addr v4{};
-    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
-        return v4.s_addr == htonl(INADDR_ANY);
-    }
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-        return IN6_IS_ADDR_UNSPECIFIED(&v6);
-    }
-    return false;
-}
-
-std::vector<std::string> resolve_endpoint_ips(const std::string& raw_address,
-                                              const std::shared_ptr<DnsResolver>& dns) {
-    std::string host = strip_brackets(raw_address);
-    if (host.empty()) return {};
-    in_addr v4{};
-    in6_addr v6{};
-    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
-        ::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-        return {host};
-    }
-    if (dns) return dns->lookup(host);
-    DnsResolver fallback;
-    return fallback.lookup(host);
-}
-
-int connect_tcp_timeout(const std::string& ip, uint16_t port, int timeout_ms, int& out_family) {
-    sockaddr_storage ss{};
-    socklen_t ss_len = 0;
-    int family = 0;
-    if (!parse_ip_sockaddr(ip, port, ss, ss_len, family)) return -1;
-
-    int fd = ::socket(family, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    set_socket_nosigpipe(fd, /*tcp=*/true);
-
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        ::close(fd);
-        return -1;
-    }
-
-    int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len);
-    if (rc < 0) {
-        if (errno != EINPROGRESS) {
-            ::close(fd);
-            return -1;
-        }
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        int prc = 0;
-        do {
-            prc = ::poll(&pfd, 1, timeout_ms);
-        } while (prc < 0 && errno == EINTR);
-        if (prc <= 0) {
-            ::close(fd);
-            return -1;
-        }
-        int so_err = 0;
-        socklen_t err_len = sizeof(so_err);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 || so_err != 0) {
-            ::close(fd);
-            return -1;
-        }
-    }
-
-    if (::fcntl(fd, F_SETFL, flags) < 0) {
-        ::close(fd);
-        return -1;
-    }
-    set_socket_timeouts(fd, timeout_ms);
-    out_family = family;
-    return fd;
-}
-
-bool socks_client_authenticate(int fd, const std::string& user, const std::string& pass) {
-    if (user.size() > 255 || pass.size() > 255) return false;
-    if (user.empty()) {
-        const uint8_t hello[] = {0x05, 0x01, 0x00};
-        if (!write_all(fd, hello, sizeof(hello))) return false;
-        uint8_t method_reply[2];
-        if (!read_exact(fd, method_reply, 2)) return false;
-        return method_reply[0] == 0x05 && method_reply[1] == 0x00;
-    }
-
-    const uint8_t hello[] = {0x05, 0x02, 0x00, 0x02};
-    if (!write_all(fd, hello, sizeof(hello))) return false;
-    uint8_t method_reply[2];
-    if (!read_exact(fd, method_reply, 2) || method_reply[0] != 0x05) return false;
-    if (method_reply[1] == 0x00) return true;
-    if (method_reply[1] != 0x02) return false;
-
-    uint8_t auth[3 + 255 + 255];
-    size_t auth_len = 0;
-    auth[auth_len++] = 0x01;
-    auth[auth_len++] = static_cast<uint8_t>(user.size());
-    std::memcpy(auth + auth_len, user.data(), user.size());
-    auth_len += user.size();
-    auth[auth_len++] = static_cast<uint8_t>(pass.size());
-    if (!pass.empty()) {
-        std::memcpy(auth + auth_len, pass.data(), pass.size());
-        auth_len += pass.size();
-    }
-    if (!write_all(fd, auth, auth_len)) return false;
-
-    uint8_t auth_reply[2];
-    if (!read_exact(fd, auth_reply, 2)) return false;
-    return auth_reply[0] == 0x01 && auth_reply[1] == 0x00;
-}
-
-class SocksTcpLandingStream : public InboundStream {
-public:
-    explicit SocksTcpLandingStream(int fd) : fd_(fd) {}
-
-    ~SocksTcpLandingStream() override {
-        abort();
-        if (fd_ >= 0) ::close(fd_);
-    }
-
-    size_t read(uint8_t* buffer, size_t capacity) override {
-        for (;;) {
-            if (aborted_.load(std::memory_order_acquire)) return 0;
-            ssize_t n = ::recv(fd_, buffer, capacity, 0);
-            if (aborted_.load(std::memory_order_acquire)) return 0;
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            return static_cast<size_t>(n);
-        }
-    }
-
-    size_t write(const uint8_t* data, size_t length) override {
-        if (aborted_.load(std::memory_order_acquire) ||
-            write_closed_.load(std::memory_order_acquire)) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-        if (length == 0) return 0;
-        size_t done = 0;
-        while (done < length) {
-            ssize_t n = ::send(fd_, data + done, length - done, send_flags());
-            if (n < 0) {
-                if (errno == EINTR && !aborted_.load(std::memory_order_acquire)) continue;
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            if (n == 0) throw OpenError(OpenError::Kind::Transport);
-            done += static_cast<size_t>(n);
-        }
-        return length;
-    }
-
-    void close_write() override {
-        if (write_closed_.exchange(true, std::memory_order_acq_rel)) return;
-        if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
-    }
-
-    void abort() override {
-        write_closed_.store(true, std::memory_order_release);
-        if (aborted_.exchange(true, std::memory_order_acq_rel)) return;
-        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
-    }
-
-    int splice_read_fd() const override { return fd_; }
-
-    int splice_write_fd() const override { return fd_; }
-
-private:
-    int fd_;
-    std::atomic<bool> write_closed_{false};
-    std::atomic<bool> aborted_{false};
-};
-
-class SocksUdpLandingStream : public InboundStream {
-public:
-    SocksUdpLandingStream(int control_fd, int udp_fd, sockaddr_storage relay_addr,
-                          socklen_t relay_len, Destination destination)
-        : control_fd_(control_fd),
-          udp_fd_(udp_fd),
-          relay_addr_(relay_addr),
-          relay_len_(relay_len),
-          header_len_(format_udp_header(destination.host, destination.port, header_)),
-          last_activity_sec_(now_steady_sec()) {
-        (void)stop_.open();
-    }
-
-    ~SocksUdpLandingStream() override {
-        abort();
-        if (udp_fd_ >= 0) ::close(udp_fd_);
-        if (control_fd_ >= 0) ::close(control_fd_);
-    }
-
-    void close_write() override {
-        write_closed_.store(true, std::memory_order_release);
-    }
-
-    void abort() override {
-        write_closed_.store(true, std::memory_order_release);
-        if (closed_.exchange(true, std::memory_order_acq_rel)) return;
-        stop_.signal();
-        if (udp_fd_ >= 0) ::shutdown(udp_fd_, SHUT_RDWR);
-        if (control_fd_ >= 0) ::shutdown(control_fd_, SHUT_RDWR);
-    }
-
-    size_t read(uint8_t* buffer, size_t capacity) override {
-        static constexpr int64_t kUdpIdleTimeoutSec = 300;
-        static constexpr int kPollSliceMs = 500;
-        for (;;) {
-            if (closed_.load(std::memory_order_acquire)) return 0;
-            if (now_steady_sec() - last_activity_sec_.load(std::memory_order_relaxed) >=
-                kUdpIdleTimeoutSec) {
-                return 0;  // 300s idle UDP timeout
-            }
-
-            pollfd pfds[3]{};
-            nfds_t nfds = 2;
-            pfds[0].fd = udp_fd_;
-            pfds[0].events = POLLIN;
-            pfds[1].fd = control_fd_;
-            pfds[1].events = POLLIN;
-            if (stop_.fd() >= 0) {
-                pfds[2].fd = stop_.fd();
-                pfds[2].events = POLLIN;
-                nfds = 3;
-            }
-
-            int prc = ::poll(pfds, nfds, kPollSliceMs);
-            if (closed_.load(std::memory_order_acquire)) return 0;
-            if (prc < 0) {
-                if (errno == EINTR) continue;
-                return 0;
-            }
-            if (prc == 0) {
-                continue;
-            }
-            if (nfds == 3 && pfds[2].revents != 0) {
-                return 0;
-            }
-            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-                uint8_t dummy = 0;
-                ssize_t cn = ::recv(control_fd_, &dummy, 1, 0);
-                if (cn <= 0 && !(cn < 0 && errno == EINTR)) {
-                    return 0;  // control connection closed
-                }
-            }
-            if (!(pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
-                continue;
-            }
-
-            sockaddr_storage from{};
-            socklen_t from_len = sizeof(from);
-            ssize_t n = ::recvfrom(udp_fd_, rx_buf_.data(), rx_buf_.capacity(), 0,
-                                   reinterpret_cast<sockaddr*>(&from), &from_len);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                if (closed_.load(std::memory_order_acquire)) return 0;
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            if (!socks_wire::same_endpoint(from, from_len, relay_addr_, relay_len_)) {
-                continue;
-            }
-            if (n == 0) continue;
-
-            auto offset = socks_wire::udp_payload_offset(rx_buf_.data(), static_cast<size_t>(n));
-            if (!offset.has_value()) continue;
-            last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
-            size_t payload_len = static_cast<size_t>(n) - *offset;
-            size_t copy_len = std::min(capacity, payload_len);
-            if (copy_len > 0) {
-                std::memcpy(buffer, rx_buf_.data() + *offset, copy_len);
-            }
-            return copy_len;
-        }
-    }
-
-    size_t write(const uint8_t* data, size_t length) override {
-        if (closed_.load(std::memory_order_acquire) ||
-            write_closed_.load(std::memory_order_acquire) || header_len_ == 0) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-        if (send_udp_datagram(udp_fd_, header_, header_len_, data, length,
-                              reinterpret_cast<const sockaddr*>(&relay_addr_), relay_len_) < 0) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-        last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
-        return length;
-    }
-
-private:
-    static int64_t now_steady_sec() noexcept {
-        return std::chrono::duration_cast<std::chrono::seconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    }
-
-    int control_fd_;
-    int udp_fd_;
-    sockaddr_storage relay_addr_;
-    socklen_t relay_len_;
-    StopPipe stop_;
-    uint8_t header_[kMaxUdpHeaderLen];
-    size_t header_len_{0};
-    AlignedRawBuf rx_buf_{65535};
-    std::atomic<bool> write_closed_{false};
-    std::atomic<bool> closed_{false};
-    std::atomic<int64_t> last_activity_sec_{0};
-};
-
 }  // namespace
 
 struct SocksInbound::ClientGuard {
@@ -593,6 +238,7 @@ SocksInbound::~SocksInbound() {
             ::shutdown(fd, SHUT_RDWR);
         }
     }
+    // Workers can still transfer sockets to the reactor until they exit.
     workers_.shutdown();
     if (reactor_) reactor_->close_owner_sync(this);
 }
@@ -761,8 +407,7 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
 void SocksInbound::handle_connection(ClientGuard& guard) {
     if (stopping_.load(std::memory_order_acquire)) return;
     const int fd = guard.fd;
-    // Enforce a 15s deadline on SOCKS5 authentication + request header so slow
-    // or abandoned connections never pin a worker thread indefinitely.
+    // The handshake timeout applies per socket operation. Relay timeouts begin after parsing.
     set_tcp_socket_timeouts(fd, 15'000, 15'000);
     std::string email;
     if (!authenticate(fd, email)) return;
@@ -801,8 +446,8 @@ void SocksInbound::handle_connect(ClientGuard& guard, const Destination& destina
                                   const std::string& email, const std::string& local_host) {
     const int fd = guard.fd;
     auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
-    // `SocksTcpStream` now owns closing `fd`; untrack before `stream` expires so
-    // descriptor reuse cannot erase a newer connection from `active_fds_`.
+    // The stream closes the socket. Remove it from active_fds_ before the last
+    // reference drops so a reused descriptor cannot lose its registration.
     guard.disarm_close();
     struct UntrackBeforeClose {
         ClientGuard& g;
@@ -853,159 +498,6 @@ void SocksInbound::handle_associate(ClientGuard& guard, const std::string& clien
     write_reply(fd, 0, local_host, association.relay_port());
     guard.untrack();
     association.attach_to_reactor(this, reactor_);
-}
-
-LandFn make_socks_landing(SocksLandingConfig config) {
-    return [cfg = std::move(config)](const Destination& destination) -> std::shared_ptr<InboundStream> {
-        if (cfg.address.empty() || cfg.port == 0 || destination.host.empty() ||
-            destination.port == 0) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        auto candidates = resolve_endpoint_ips(cfg.address, cfg.dns);
-        if (candidates.empty()) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        int control_fd = -1;
-        int control_family = 0;
-        std::string server_ip;
-        for (const auto& ip : candidates) {
-            int fam = 0;
-            int fd = connect_tcp_timeout(ip, cfg.port, kLandingTimeoutMs, fam);
-            if (fd >= 0) {
-                control_fd = fd;
-                control_family = fam;
-                server_ip = ip;
-                break;
-            }
-        }
-        if (control_fd < 0) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        if (!socks_client_authenticate(control_fd, cfg.user, cfg.pass)) {
-            ::close(control_fd);
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        if (destination.transport == Transport::Tcp) {
-            std::vector<uint8_t> req{0x05, 0x01, 0x00};
-            if (!append_address(destination.host, destination.port, req) ||
-                !write_all(control_fd, req.data(), req.size())) {
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-
-            uint8_t reply_hdr[4];
-            if (!read_exact(control_fd, reply_hdr, 4) || reply_hdr[0] != 0x05 ||
-                reply_hdr[1] != 0x00) {
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            if (!read_address(control_fd, reply_hdr[3]).has_value()) {
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-
-            // Clear receive timeout for steady-state TCP relay.
-            struct timeval zero_tv{};
-            ::setsockopt(control_fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
-            return std::make_shared<SocksTcpLandingStream>(control_fd);
-        }
-
-        // Transport::Udp: negotiate UDP ASSOCIATE on the TCP control channel.
-        std::vector<uint8_t> req{0x05, 0x03, 0x00};
-        const std::string zero_bind = (control_family == AF_INET6) ? "::" : "0.0.0.0";
-        if (!append_address(zero_bind, 0, req) ||
-            !write_all(control_fd, req.data(), req.size())) {
-            ::close(control_fd);
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        uint8_t reply_hdr[4];
-        if (!read_exact(control_fd, reply_hdr, 4) || reply_hdr[0] != 0x05 ||
-            reply_hdr[1] != 0x00) {
-            ::close(control_fd);
-            throw OpenError(OpenError::Kind::Transport);
-        }
-        auto bound = read_address(control_fd, reply_hdr[3]);
-        if (!bound.has_value() || bound->second == 0) {
-            ::close(control_fd);
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        std::string relay_host = strip_brackets(bound->first);
-        if (is_unspecified_ip(relay_host)) {
-            relay_host = server_ip;
-        }
-
-        sockaddr_storage relay_addr{};
-        socklen_t relay_len = 0;
-        int relay_family = 0;
-        if (!parse_ip_sockaddr(relay_host, bound->second, relay_addr, relay_len, relay_family)) {
-            auto relay_ips = resolve_endpoint_ips(relay_host, cfg.dns);
-            bool ok = false;
-            for (const auto& rip : relay_ips) {
-                if (parse_ip_sockaddr(rip, bound->second, relay_addr, relay_len, relay_family)) {
-                    ok = true;
-                    break;
-                }
-            }
-            if (!ok) {
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-        }
-
-        if (relay_family == AF_INET6 &&
-            IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&relay_addr)->sin6_addr)) {
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&relay_addr);
-            in_addr v4{};
-            std::memcpy(&v4, &sin6->sin6_addr.s6_addr[12], 4);
-            const uint16_t port_be = sin6->sin6_port;
-            std::memset(&relay_addr, 0, sizeof(relay_addr));
-            auto* sin = reinterpret_cast<sockaddr_in*>(&relay_addr);
-            sin->sin_family = AF_INET;
-            sin->sin_addr = v4;
-            sin->sin_port = port_be;
-            relay_len = sizeof(sockaddr_in);
-            relay_family = AF_INET;
-        }
-
-        int udp_fd = ::socket(relay_family, SOCK_DGRAM, 0);
-        if (udp_fd < 0) {
-            ::close(control_fd);
-            throw OpenError(OpenError::Kind::Transport);
-        }
-        set_socket_nosigpipe(udp_fd, /*tcp=*/false);
-        if (relay_family == AF_INET6) {
-            int yes = 1;
-            ::setsockopt(udp_fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
-            sockaddr_in6 local6{};
-            local6.sin6_family = AF_INET6;
-            local6.sin6_addr = in6addr_any;
-            local6.sin6_port = 0;
-            if (::bind(udp_fd, reinterpret_cast<const sockaddr*>(&local6), sizeof(local6)) < 0) {
-                ::close(udp_fd);
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-        } else {
-            sockaddr_in local4{};
-            local4.sin_family = AF_INET;
-            local4.sin_addr.s_addr = htonl(INADDR_ANY);
-            local4.sin_port = 0;
-            if (::bind(udp_fd, reinterpret_cast<const sockaddr*>(&local4), sizeof(local4)) < 0) {
-                ::close(udp_fd);
-                ::close(control_fd);
-                throw OpenError(OpenError::Kind::Transport);
-            }
-        }
-
-        return std::make_shared<SocksUdpLandingStream>(control_fd, udp_fd, relay_addr, relay_len,
-                                                       destination);
-    };
 }
 
 }  // namespace kerlico

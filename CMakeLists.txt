@@ -1,5 +1,5 @@
 # kerlico/socks — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-socks LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -9,10 +9,11 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-socks STATIC
   src/socks.cpp
+  src/landing.cpp
   src/udp_associate.cpp
   src/module.cpp)
 target_include_directories(kerlico-socks PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(kerlico-socks PUBLIC kerlico-module  PRIVATE )
+target_link_libraries(kerlico-socks PUBLIC kerlico-module)
 kerlico_add_protocol(NAME socks TARGET kerlico-socks)
 
 if(PROJECT_IS_TOP_LEVEL)

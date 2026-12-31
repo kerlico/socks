@@ -1,6 +1,3 @@
-// SOCKS5 module entry point: turns node / landing JSON into SocksInbound and
-// the SOCKS5 landing dialer. See docs/architecture.md.
-
 #include "kerlico/module/module.hpp"
 #include "socks.hpp"
 
@@ -12,7 +9,7 @@ using namespace kerlico::modjson;
 
 std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& outbound,
                                           Stats& stats, std::string& error) {
-    // SOCKS historically reads `settings.accounts` before `settings.users`.
+    // Top-level users override settings.accounts, which takes precedence over settings.users.
     std::vector<ModuleAccount> accounts = spec.accounts;
     if (!spec.accounts_external && spec.settings.is_object() &&
         spec.settings.contains("accounts") && spec.settings["accounts"].is_array()) {
