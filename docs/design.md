@@ -1,62 +1,56 @@
 # SOCKS5 Design
 
-- Repository: `kerlico/socks` (module `socks`, config aliases `socks`, `socks5`)
-- Role: server inbound (CONNECT + UDP ASSOCIATE) and landing dialer
-- Interoperability: RFC 1928 (SOCKS5), RFC 1929 (username/password auth)
-- Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+[English](design.md) · [简体中文](zh/design.md)
+
+The `socks` module in `kerlico/socks` implements both sides of SOCKS5. See the [Kerlico architecture](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md) for routing and landing selection.
 
 ## 1. Scope
 
-**Supported inbound**: `socks5` with `noauth` or `password` authentication, TCP CONNECT and UDP ASSOCIATE, over IPv4 and IPv6.
-**Supported landing**: the SOCKS5 landing dialer (`make_socks_landing`), with or without password auth.
-**Not supported**: BIND, SOCKS4/4a, GSS-API auth, and fragmentation (`FRAG != 0`).
+Both `socks` and `socks5` select the same inbound and landing dialer (`make_socks_landing`). Both support TCP `CONNECT`, `UDP ASSOCIATE`, IPv4, IPv6 and domain targets, with `noauth` or `password` authentication. The module excludes `BIND`, SOCKS4/4a, GSS-API and UDP fragmentation (`FRAG != 0`).
 
 ## 2. Interoperability
 
-The reference is RFC 1928 / RFC 1929. The tests implement hand-rolled official clients (`tests/socks_connect.cpp`, `tests/socks_auth.cpp`, `tests/socks_udp.cpp`) and exercise the full negotiation, relay and error paths.
+RFC 1928 defines SOCKS5 and RFC 1929 defines username/password authentication. The local wire clients in `tests/socks_connect.cpp`, `tests/socks_auth.cpp` and `tests/socks_udp.cpp` exercise negotiation, relay and error handling. These tests use the RFCs as the reference and do not require an external client release.
 
 ## 3. Architecture
 
 ```mermaid
 flowchart TB
-    CLI["external SOCKS5 client"]
-    subgraph IN["src/socks.cpp · SocksInbound"]
-        NEG["method negotiation + CONNECT"]
-        AUTH["RFC 1929 username/password"]
-    end
-    subgraph UA["src/udp_associate.cpp · UdpAssociate"]
-        BIND["bound UDP socket per control conn"]
-        WRAP["RFC 1928 §7 datagram wrap/unwrap"]
-    end
-    OUT["kerlico-outbound (SDK)"]
-    LAND["make_socks_landing<br/>(in socks.cpp)"]
-    RMT["remote SOCKS5 server"]
-    ECHO["target"]
-    CLI --> NEG --> AUTH
-    AUTH -- "Handoff" --> OUT --> ECHO
-    CLI --> BIND --> WRAP
-    WRAP -- "one Handoff per target" --> OUT
-    OUT -- "native UDP descriptor" --> R["SocksRelayReactor"] --> WRAP
-    OUT --> LAND --> RMT
+    IN["SocksInbound · socks.cpp"] --> NEG["Method selection and optional RFC 1929 authentication"]
+    IN --> TCP["CONNECT · SocksTcpStream"]
+    IN --> UDP["UDP ASSOCIATE · UdpAssociate"]
+    TCP & UDP --> WIRE["socks_wire.hpp"]
+    TCP & UDP --> OUT["kerlico-outbound · SDK"]
+    TCP & UDP --> R["SocksRelayReactor"]
+    OUT --> LAND["make_socks_landing · landing.cpp"]
+    LAND --> WIRE
+    LAND --> RMT["Remote SOCKS5 server"]
 ```
+
+`SocksInbound` authenticates the client before dispatch. The SDK selects a route and invokes the landing dialer only when the selected exit requires one.
 
 | File | Role |
 |---|---|
-| `src/socks.cpp/.hpp` | `SocksInbound`: listener, negotiation, auth, CONNECT handoff, dynamic users, and `make_socks_landing` |
-| `src/socks_wire.hpp` | SOCKS5 header encode/decode helpers (`kerlico::socks_wire`) |
-| `src/udp_associate.cpp` | UDP ASSOCIATE relay: per-association state attached to a relay shard (or standalone receiver); per-datagram SOCKS5 header handling |
+| `src/socks.cpp/.hpp` | `SocksInbound` listener, negotiation, auth, CONNECT handoff and dynamic users |
+| `src/landing.cpp` | `make_socks_landing` closes pending sockets on negotiation failure and moves each `LandingSocket` into the stream on success. TCP uses the control socket as a stream. UDP retains it alongside the relay socket. |
+| `src/socks_wire.hpp` | SOCKS5 header codecs and IP endpoint helpers (`kerlico::socks_wire`) |
+| `src/udp_associate.cpp` | UDP ASSOCIATE state on a relay shard or standalone receiver, with SOCKS5 header handling per datagram |
 | `src/socks_reactor.hpp` | Shared `kqueue`/`epoll` event loop for TCP pairs and UDP ASSOCIATE sockets/targets, with group and owner teardown |
-| `src/socks_tcp.hpp` | Nonblocking TCP pair relay: `kqueue` `ev.data`-bounded reads, deferred half-close drain, Linux 256 KiB shared-pipe `splice` |
+| `src/socks_tcp.hpp` | Nonblocking TCP pair relay with `kqueue` `ev.data`-bounded reads, deferred half-close drain, Linux 256 KiB shared-pipe `splice` |
 | `src/socks_sockmap.hpp` | Dependency-free Linux eBPF `SOCKHASH` (`BPF_SK_SKB_STREAM_VERDICT` + `SO_COOKIE`) passthrough |
-| `src/module.cpp` | `kerlico::modules::socks()`: JSON → inbound / landing |
+| `src/module.cpp` | `kerlico::modules::socks()` parses JSON for inbounds and landings |
 
 ## 4. Wire format
 
-Negotiation: `[VER=5][NMETHODS][METHODS…]` → `[VER=5][METHOD]`; `0x00` noauth, `0x02` password. Password auth (RFC 1929): `[VER=1][ULEN][USER][PLEN][PASS]` → `[VER=1][STATUS]`.
+| Message | Fields in wire order |
+|---|---|
+| Method negotiation | `[VER=5][NMETHODS][METHODS…]` → `[VER=5][METHOD]`. Methods include `0x00` (no authentication), `0x02` (password) and `0xff` (refused). |
+| RFC 1929 | `[VER=1][ULEN][USER][PLEN][PASS]` → `[VER=1][STATUS]`. Status `0` means success. |
+| Request | `[VER=5][CMD][RSV=0][ATYP][DST.ADDR][DST.PORT]`. `0x01` requests `CONNECT` and `0x03` requests `UDP ASSOCIATE`. |
+| Reply | `[VER=5][REP][RSV=0][ATYP][BND.ADDR][BND.PORT]` |
+| UDP datagram (RFC 1928 §7) | `[RSV=0][RSV=0][FRAG=0][ATYP][DST.ADDR][DST.PORT][DATA]`. The receiver discards fragments. |
 
-Request: `[VER=5][CMD][RSV=0][ATYP][DST.ADDR][DST.PORT]` with `CMD 0x01` CONNECT, `ATYP 0x01` IPv4, `0x03` domain, `0x04` IPv6. Reply: `[VER=5][REP][RSV][ATYP][BND.ADDR][BND.PORT]`.
-
-UDP ASSOCIATE datagram (RFC 1928 §7): `[RSV=0][RSV=0][FRAG=0][ATYP][DST.ADDR][DST.PORT][DATA]`. Fragments are rejected.
+`ATYP` selects IPv4 (`0x01`), a length-prefixed domain (`0x03`) or IPv6 (`0x04`). Ports use 2 bytes in network order.
 
 ## 5. Handshake and session lifecycle
 
@@ -76,17 +70,26 @@ sequenceDiagram
     end
     C->>I: CONNECT target
     I->>O: Handoff(tag, user, target)
-    O->>T: dial (once; fail = terminate)
-    I-->>C: [5][0][BND]
-    loop both directions
-        C-->>T: relayed bytes
+    O->>T: Dial through the selected exit
+    alt connected
+        O-->>I: report_connect(true)
+        I-->>C: [5][0][BND]
+        loop both directions
+            C-->>T: relayed bytes
+            T-->>C: relayed bytes
+        end
+    else failed
+        O-->>I: report_connect(false)
+        I-->>C: [5][3][BND]
     end
 ```
 
+The diagram shows a successful negotiation followed by a `CONNECT` without sniffing. If the SDK needs client bytes for sniffing, it acknowledges `CONNECT` before reading them. `report_connect` sends at most one reply.
+
 The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`,
 submitting accepted clients to a bounded joinable `CompactWorkerPool` (capped at
-64 1 MiB-stack workers and 1,024 pending sockets so connection floods cannot
-exhaust threads or descriptors). Shutdown signals the pipe and joins the accept
+64 workers with 1 MiB stacks and 1,024 pending sockets to limit resource
+use during connection floods). Shutdown signals the pipe and joins the accept
 thread before closing the listener, shuts down active client sockets, and shuts
 down and joins the worker pool. Each worker (or cancelled queued slot) untracks
 its socket before close, so descriptor reuse cannot remove a newer connection
@@ -101,15 +104,18 @@ address for the reply and UDP ASSOCIATE binds the relay to it while pinning the
 expected client IP to the TCP control peer (and any non-zero `DST.ADDR` /
 `DST.PORT` requested in `UDP ASSOCIATE`, per RFC 1928 §7).
 
-UDP state per association:
+Each UDP association follows its TCP control connection.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Control: UDP ASSOCIATE granted
     Control --> Relaying: first wrapped datagram
     Relaying --> Relaying: per-target Handoff, replies re-wrapped
-    Relaying --> [*] : control connection closes
+    Control --> [*] : control EOF, timeout or shutdown
+    Relaying --> [*] : control EOF, timeout or shutdown
 ```
+
+Closing the control connection retires the relay and all of its targets, even when no datagram has arrived.
 
 ## 6. Data plane
 
@@ -135,7 +141,7 @@ per-datagram `inet_ntop` or string allocations, and wakes blocked `read()` calls
 immediately on `abort()`.
 
 ```mermaid
-flowchart LR
+flowchart TB
     C["Client UDP"] --> V["Validate source and RFC 1928 header"]
     V --> K["Four recent wire keys and flat map"]
     K -->|"Miss"| D["Dispatch pool"] --> O["Outbound routes and dials"]
@@ -182,47 +188,47 @@ when the last inbound or standalone association drops its reference.
 
 ## 7. Configuration
 
-Inbound `settings` (`src/module.cpp`):
+[The module entry point](../src/module.cpp) reads inbound settings and account fields. A node-level `users` array takes precedence even when empty.
 
-| Key | Type | Default | Notes |
+| Inbound key | Type | Default | Alias and behavior |
 |---|---|---|---|
-| `auth` | string | `"password"` when `users` is non-empty, else `"noauth"` | `noauth` or `password`; `"password"` requires `users` (may be `"users": []` for dynamic `Users/Add`) |
+| `auth` | string | `"password"` with accounts, otherwise `"noauth"` | Only these two values are valid. Explicit `password` with no accounts requires node-level `"users": []` for dynamic `Users/Add`. |
+| `accounts` | object array | `[]` | Without node-level `users`, the module prefers `settings.accounts` over the SDK lists `settings.users`, `settings.clients` and `settings.peers`, in that order. |
+| Account `email` | string | `socks-user-N` | `N` starts at 1 for configured accounts. Dynamic removal uses the email. |
+| Account `user` | string | required for password authentication | `username`. Must be nonempty. |
+| Account `pass` | string | required for password authentication | `password`. Must be nonempty. |
 
-Per-user fields (password nodes): `email`, `user` (alias `username`), `pass` (alias `password`).
-
-Landing `settings`:
-
-| Key | Type | Default | Alias | Notes |
-|---|---|---|---|---|
-| `user` | string | `""` | `username` | omit for a noauth remote |
-| `pass` | string | `""` | `password` | |
+| Landing key | Type | Default | Alias and behavior |
+|---|---|---|---|
+| `user` | string | `""` | `username`. An empty value offers only `noauth`. A nonempty value offers both methods. |
+| `pass` | string | `""` | `password`. Sent only if the server selects RFC 1929. |
 
 ## 8. Security notes
 
-- Password auth failures get the RFC 1929 failure reply and the connection closes; no timing or error text distinguishes unknown user from wrong password. Omitting `settings.auth` when `users` are configured defaults to `password` rather than `noauth`.
-- `UDP ASSOCIATE` requires client datagrams to arrive from the authenticated TCP control connection's peer IP (and any non-zero `DST.ADDR`/`DST.PORT` specified in `UDP ASSOCIATE`), and `SocksUdpLandingStream` drops datagrams not originating from the negotiated relay `(IP, port)`.
-- Client handshakes run on a bounded joinable `CompactWorkerPool` with a 15 s header timeout, preventing unbounded thread creation under connection floods.
-- Landing credentials (`user`, `pass`) never appear in logs, the API or error messages.
-- The inbound only authenticates and hands off; it never dials.
+- RFC 1929 sends credentials in cleartext. SOCKS5 provides no replay protection. An unknown user and a wrong password receive the same failure reply, then the connection closes. Omitting `settings.auth` with a nonempty account list selects `password`.
+- `UDP ASSOCIATE` checks the control peer IP and any specified nonzero `DST.ADDR` or `DST.PORT`. `SocksUdpLandingStream` drops datagrams from outside the negotiated relay address and port.
+- The bounded `CompactWorkerPool` applies 15 s socket read and write timeouts during authentication and request parsing.
+- Landing credentials (`user`, `pass`) must never appear in logs, the API or error messages.
+- The inbound authenticates and hands off flows. Only the SDK outbound selects an exit and initiates dialing.
 
 ## 9. Testing
 
 | Test | Covers |
 |---|---|
 | `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
-| `socks_auth` | Password auth: wrong credentials refused, correct credentials relay, omitted `auth` with `users` defaulting to `password`, empty `password` rejection without `users`, and dynamic `UserOps` |
+| `socks_auth` | Password authentication with wrong credentials refused, correct credentials relay, omitted `auth` with `users` defaulting to `password`, empty `password` rejection without `users`, and dynamic `UserOps` |
 | `socks_shutdown` | Listener shutdown with pending handshakes, bounded worker pool flood teardown, descriptor reuse and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
 | `socks_udp` | Source IP and `DST.ADDR`/`DST.PORT` pinning checks, truncation, malformed headers, burst ordering, empty datagrams, mixed jumbo bursts, domain wire preservation, alternating targets and byte counts |
-| `socks_landing` | Landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite, >4 KiB jumbo payload, spoofed non-relay sender port rejection, `abort()` wakeup), multi-landing failover, FakeDNS routing through a UDP landing |
+| `socks_landing` | Landing with noauth or password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite, >4 KiB jumbo payload, spoofed non-relay sender port rejection, `abort()` wakeup), multi-landing failover, FakeDNS routing through a UDP landing |
 
 ## 10. Performance
 
 ### Native TCP adoption (`f510774`, Rank 2)
 
 On macOS arm64 (`-O3 -UNDEBUG`), `r2` (`f510774`) was compared against `r1_sdk`
-(`fe632ed` on finalized SDK `7680b6c`) using `tests/bench/abba.py` (3.0 s window
+(`fe632ed` on finalized SDK `7680b6c`) using the historical `tests/bench/abba.py` driver (3.0 s window
 after 200 ms warmup, 4 flows, 1 Gbit/s offered load, `ABBAABBA`). Both modes
-passed `abba.py` with identical SHA-256 digests:
+passed `abba.py` with identical SHA-256 digests.
 
 | Mode | Order | CPU ns/B | Unix calls/MiB | Context switches | Footprint (bytes) | Threads |
 |---|---|---|---|---|---|---|
@@ -231,19 +237,19 @@ passed `abba.py` with identical SHA-256 digests:
 | `W1b` (`1 KiB` up) | AB | 2.469 → 2.291 | 764.4 → 952.1 | 83,508 → 41,102 | 1,646,784 → 1,089,728 | 10 → 3 |
 | `W1b` (`1 KiB` up) | BA | 2.341 → 1.653 | 591.9 → 494.2 | 62,190 → 26,769 | 1,654,988 → 1,089,728 | 10 → 3 |
 
-Note: `r2` met the `<= 0.75 ns/B` `W1a` ceiling (even improving on blocking
+`r2` met the `<= 0.75 ns/B` `W1a` ceiling (even improving on blocking
 `SO_RCVTIMEO`), cut `W1a`/`W1b` threads from `10` to `3`, and cut physical
 footprint by ~34%. Under a separate quiet-load run, `r2` measured
 `0.678 / 0.732 ns/B` on `W1a` and `2.726 / 1.862 ns/B` on `W1b`.
 
-### Reverted experiment: persistent handshake pool (Rank 3)
+### Persistent handshake pool experiment (Rank 3)
 
 A candidate adding a lazy 24-worker `HandshakePool`, 576-byte buffered handshake
 parsing, `AccountSnapshot`, `FlatHashMap` `active_fds_`, and cached `bound_host_`
 passed `6/6` tests but failed `abba.py` on all three modes (`W1a`, `W1b`, `W2`)
 because keeping an idle handshake worker alive during steady-state transfer
 added `+1` thread (`3 → 4` on TCP, `8 → 9` on UDP) and `+24–32 KiB` physical
-footprint with no steady-state benefit. It was reverted back to `f510774`.
+footprint with no steady-state benefit. The benchmark retained `f510774`.
 
 ### Unified UDP ASSOCIATE reactor shards (`84168b7`, Rank 2b)
 
@@ -252,18 +258,19 @@ eliminated per-association receiver threads and `poll()` wakeups. All 6
 standalone gates (`release`, `leaks`, `ASan+UBSan`, `TSan`, Linux `aarch64` and
 `x86_64`) passed with zero leaks and zero races. Under concurrent background
 host `vitest` load, `r2b_w2_final.jsonl` completed 7/8 `W2` observations before
-the 30 s runner cap (each verifying all `200,000,000` bytes and SHA-256):
+the 30 s runner cap (each verifying all `200,000,000` bytes and SHA-256).
 `r2` observed `14.42–16.66 ns/B`, `4,500–4,516 calls/MiB`, `67,741–70,664 csw`,
 `8–10` threads, and `1.31–1.49 MiB`, while `r2b` observed `12.40–14.24 ns/B`,
 `4,320–4,499 calls/MiB`, `28,451–65,316 csw`, `4–5` threads, and
 `1.26–1.34 MiB` (approaching the `4,194 calls/MiB` macOS 4-syscall round-trip
-floor). Re-run `abba.py` on an idle host to record a full 8/8 `r2b` summary.
+floor). The [quiet-host repeat](plans/2026-12-26-data-plane-optimization.md) completed 8/8 observations. In AB/BA order, thread counts changed from 8.0/9.0 to 5.0/4.5, CPU from 10.81/11.23 to 10.84/10.46 ns/B, calls from 5,231/5,284 to 5,338/5,295 per MiB and footprint from 1.28/1.33 to 1.40/1.30 MiB. AB variation exceeded the strict `abba.py` threshold. Both orders used fewer threads.
 
 ### Zero-allocation UDP landing (Rank 4)
 
 `SocksUdpLandingStream` pre-encodes its header once and uses a demand-paged
 `AlignedRawBuf(65535)` with `udp_payload_offset()`. Native `W1/W2` workloads do
-not execute landing code, so no ABBA credit is claimed; `socks_landing` verifies
+not execute landing code, so ABBA does not measure landing performance.
+`socks_landing` verifies
 a 5,000-byte UDP round trip alongside existing IPv4/IPv6 and FakeDNS checks.
 
 ### Native UDP adoption (`fe632ed`, Rank 1)
@@ -272,7 +279,7 @@ On macOS arm64 with `-O3 -UNDEBUG`, SDK `293f548` and baseline `3cab9dd`, the
 parent drove four loopback associations each alternating four echo targets.
 Each run offered 500 Mbit/s of 1,000-byte payloads for 200 ms of warmup and
 3.0 s of measurement. Only the child server was sampled. Two ABBA rounds took
-27.30 s. All eight runs verified 200,000,000 payload bytes including warmup,
+27.30 s. All 8 runs verified 200,000,000 payload bytes including warmup,
 matching SHA-256 digests on both legs, traffic counters and descriptor counts.
 
 | Order | CPU ns/B | Unix calls/MiB | Context switches | Footprint in bytes | Threads |
@@ -289,7 +296,7 @@ and 2,200 calls/MiB targets.
 A macOS IPv4 loopback comparison used baseline `550f242` and candidate `ca2aeeb`
 with the same Release SDK `da1411f`. A separate driver paced one flow for 10 s
 per direction and rate. Each pair alternated revision order. UDP used 1400-byte
-payloads after a one-byte round trip to warm the target. TCP used 65536-byte
+payloads after a 1-byte round trip to warm the target. TCP used 65536-byte
 writes. CPU is proxy user plus system time as a percentage of one core, measured
 with `getrusage`. Each pair below lists baseline then candidate.
 
@@ -308,7 +315,7 @@ UDP uplink CPU fell by 43–52%. Peak UDP RSS was 1.77–2.12 MiB for the baseli
 and 1.72–1.73 MiB for the candidate. No UDP sequence number repeated or went
 backwards. TCP delivered every byte at each limit. TCP CPU varied in both
 directions across rates. The handshake removed one `getsockname` per connection.
-The steady-state TCP relay remains in the SDK.
+Both measured revisions used the SDK for steady-state TCP relay.
 
 **Loss checks.** A second 10 s run reversed the order at 500 and 1000 Mbit/s.
 At 500 Mbit/s the uplink again missed more packets on the candidate (337 / 1862).
