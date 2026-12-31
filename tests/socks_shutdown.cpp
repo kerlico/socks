@@ -215,5 +215,30 @@ int main() {
         assert(fd_count() == before);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+
+    // Flood shutdown check: open more concurrent idle connections (120) than
+    // the bounded worker pool ceiling (64), then destroy SocksInbound and verify
+    // both running and queued slots close and join cleanly with zero fd leaks.
+    {
+        std::vector<int> flood;
+        flood.reserve(120);
+        {
+            SocksInbound inbound("flood-shutdown", outbound, stats);
+            assert(inbound.listen("127.0.0.1", 0));
+            const uint16_t port = inbound.bound_port();
+            for (int i = 0; i < 120; ++i) {
+                flood.push_back(connect_client(port));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        for (int fd : flood) {
+            uint8_t byte = 0;
+            auto n = ::recv(fd, &byte, 1, 0);
+            assert(n == 0 || (n < 0 && errno == ECONNRESET));
+            ::close(fd);
+        }
+        assert(fd_count() == before);
+    }
+
     std::printf("SOCKS shutdown fd count %d -> %d\n", before, fd_count());
 }

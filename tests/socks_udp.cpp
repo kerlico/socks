@@ -9,7 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -74,6 +77,41 @@ bool recv_exact(int fd, uint8_t* buffer, size_t length) {
         done += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool can_bind_ipv4(uint32_t addr_be) {
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = addr_be;
+    sin.sin_port = 0;
+    bool ok = (::bind(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0);
+    ::close(fd);
+    return ok;
+}
+
+// Finds a bindable local IPv4 distinct from 127.0.0.1 (e.g. 127.0.0.2 on Linux
+// or an active interface address on macOS/BSD), or 0 if none is configured.
+uint32_t find_secondary_local_ipv4() {
+    const uint32_t lo2 = htonl(0x7F000002u);
+    if (can_bind_ipv4(lo2)) return lo2;
+    ifaddrs* ifa_list = nullptr;
+    if (::getifaddrs(&ifa_list) != 0 || !ifa_list) return 0;
+    uint32_t found = 0;
+    for (ifaddrs* ifa = ifa_list; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_UP) == 0) continue;
+        const uint32_t ip = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr)->sin_addr.s_addr;
+        if (ip == htonl(INADDR_ANY) || ip == htonl(INADDR_LOOPBACK)) continue;
+        if ((ntohl(ip) & 0xFFFF0000u) == 0xA9FE0000u) continue;  // skip 169.254.0.0/16
+        if (can_bind_ipv4(ip)) {
+            found = ip;
+            break;
+        }
+    }
+    ::freeifaddrs(ifa_list);
+    return found;
 }
 
 }  // namespace
@@ -300,6 +338,189 @@ int main() {
         (void)::sendto(u, w2->data(), w2->size(), 0, reinterpret_cast<sockaddr*>(&r), sizeof(r));
         ::close(c);
         ::close(u);
+    }
+
+    // Regression: RFC 1928 §7 client peer IP & DST.ADDR/DST.PORT pinning.
+    // 1. Non-zero DST.PORT in UDP ASSOCIATE pins the expected client UDP port
+    //    immediately so an unpinned local port cannot hijack the association.
+    {
+        int pinned_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+        int unpinned_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(pinned_udp >= 0 && unpinned_udp >= 0);
+        sockaddr_in paddr{};
+        paddr.sin_family = AF_INET;
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        paddr.sin_port = 0;
+        socklen_t plen = sizeof(paddr);
+        assert(::bind(pinned_udp, reinterpret_cast<sockaddr*>(&paddr), plen) == 0);
+        assert(::getsockname(pinned_udp, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0);
+        const uint16_t pinned_port = ntohs(paddr.sin_port);
+
+        sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        uaddr.sin_port = 0;
+        assert(::bind(unpinned_udp, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) == 0);
+
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(c >= 0 && ::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(send_all(c, hello, sizeof(hello)));
+        assert(recv_exact(c, method, 2) && method[1] == 0);
+        const uint8_t pin_req[] = {5, 3, 0, 1, 127, 0, 0, 1,
+                                   static_cast<uint8_t>(pinned_port >> 8),
+                                   static_cast<uint8_t>(pinned_port & 0xFF)};
+        assert(send_all(c, pin_req, sizeof(pin_req)));
+        uint8_t pin_rep[10]{};
+        assert(recv_exact(c, pin_rep, 10) && pin_rep[1] == 0);
+        sockaddr_in r{};
+        r.sin_family = AF_INET;
+        r.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        r.sin_port = htons((uint16_t(pin_rep[8]) << 8) | pin_rep[9]);
+
+        // Race a valid packet from `unpinned_udp` BEFORE `pinned_udp` sends anything.
+        int sink = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(sink >= 0);
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        assert(::bind(sink, reinterpret_cast<sockaddr*>(&saddr), slen) == 0);
+        assert(::getsockname(sink, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0);
+        const uint16_t sink_port = ntohs(saddr.sin_port);
+
+        const uint8_t bad_tag = 0xEE;
+        auto bad_pkt = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &bad_tag, 1);
+        assert(::sendto(unpinned_udp, bad_pkt->data(), bad_pkt->size(), 0,
+                        reinterpret_cast<const sockaddr*>(&r), sizeof(r)) ==
+               static_cast<ssize_t>(bad_pkt->size()));
+        pollfd spfd{sink, POLLIN, 0};
+        assert(::poll(&spfd, 1, 40) == 0);  // unpinned port packet was dropped!
+
+        const uint8_t ok_tag = 0x42;
+        auto ok_pkt = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &ok_tag, 1);
+        assert(::sendto(pinned_udp, ok_pkt->data(), ok_pkt->size(), 0,
+                        reinterpret_cast<const sockaddr*>(&r), sizeof(r)) ==
+               static_cast<ssize_t>(ok_pkt->size()));
+        assert(::poll(&spfd, 1, 2000) == 1);
+        uint8_t got = 0;
+        assert(::recv(sink, &got, 1, 0) == 1 && got == ok_tag);
+
+        ::close(sink);
+        ::close(c);
+        ::close(unpinned_udp);
+        ::close(pinned_udp);
+    }
+
+    // 2. Unauthorized source IP rejection:
+    //    (a) A packet whose source IP mismatches a non-zero DST.ADDR in UDP ASSOCIATE
+    //        is dropped without reaching the target.
+    //    (b) On hosts with a second local IPv4 (127.0.0.2 on Linux or an active NIC IP
+    //        on macOS/Linux), a datagram sent from an IP different from the TCP control
+    //        connection peer IP is dropped even when DST.ADDR is 0.0.0.0:0.
+    {
+        int sink = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(sink >= 0);
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        assert(::bind(sink, reinterpret_cast<sockaddr*>(&saddr), slen) == 0);
+        assert(::getsockname(sink, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0);
+        const uint16_t sink_port = ntohs(saddr.sin_port);
+
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(c >= 0 && ::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(send_all(c, hello, sizeof(hello)));
+        assert(recv_exact(c, method, 2) && method[1] == 0);
+        // Pin DST.ADDR to 127.0.0.2 while control peer is 127.0.0.1.
+        const uint8_t mismatch_req[] = {5, 3, 0, 1, 127, 0, 0, 2, 0, 0};
+        assert(send_all(c, mismatch_req, sizeof(mismatch_req)));
+        uint8_t mrep[10]{};
+        assert(recv_exact(c, mrep, 10) && mrep[1] == 0);
+        sockaddr_in r{};
+        r.sin_family = AF_INET;
+        r.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        r.sin_port = htons((uint16_t(mrep[8]) << 8) | mrep[9]);
+
+        int u = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(u >= 0);
+        const uint8_t tag = 0x99;
+        auto pkt = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &tag, 1);
+        assert(::sendto(u, pkt->data(), pkt->size(), 0,
+                        reinterpret_cast<const sockaddr*>(&r), sizeof(r)) ==
+               static_cast<ssize_t>(pkt->size()));
+        pollfd spfd{sink, POLLIN, 0};
+        assert(::poll(&spfd, 1, 40) == 0);
+        ::close(u);
+        ::close(c);
+
+        const uint32_t alt_ip = find_secondary_local_ipv4();
+        if (alt_ip != 0) {
+            SocksInbound wild("udp-wild", outbound, stats, false);
+            assert(wild.listen("0.0.0.0", 0));
+            const uint16_t wild_port = wild.bound_port();
+
+            // Authenticate TCP control connection from `alt_ip` -> `alt_ip:wild_port`.
+            int wc = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(wc >= 0);
+            sockaddr_in cbind{};
+            cbind.sin_family = AF_INET;
+            cbind.sin_addr.s_addr = alt_ip;
+            cbind.sin_port = 0;
+            sockaddr_in wdst{};
+            wdst.sin_family = AF_INET;
+            wdst.sin_addr.s_addr = alt_ip;
+            wdst.sin_port = htons(wild_port);
+            if (::bind(wc, reinterpret_cast<const sockaddr*>(&cbind), sizeof(cbind)) == 0 &&
+                ::connect(wc, reinterpret_cast<const sockaddr*>(&wdst), sizeof(wdst)) == 0) {
+                assert(send_all(wc, hello, sizeof(hello)));
+                assert(recv_exact(wc, method, 2) && method[1] == 0);
+                assert(send_all(wc, request, sizeof(request)));
+                uint8_t wrep[10]{};
+                assert(recv_exact(wc, wrep, 10) && wrep[1] == 0);
+
+                sockaddr_in wrelay{};
+                wrelay.sin_family = AF_INET;
+                wrelay.sin_addr.s_addr = alt_ip;
+                wrelay.sin_port = htons((uint16_t(wrep[8]) << 8) | wrep[9]);
+
+                // Send from unauthorized source IP 127.0.0.1 (!= control peer `alt_ip`).
+                int unauth_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+                assert(unauth_udp >= 0);
+                sockaddr_in lo_bind{};
+                lo_bind.sin_family = AF_INET;
+                lo_bind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                lo_bind.sin_port = 0;
+                assert(::bind(unauth_udp, reinterpret_cast<const sockaddr*>(&lo_bind),
+                              sizeof(lo_bind)) == 0);
+                const uint8_t bad_b = 0x77;
+                auto bad_w = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &bad_b, 1);
+                (void)::sendto(unauth_udp, bad_w->data(), bad_w->size(), 0,
+                               reinterpret_cast<const sockaddr*>(&wrelay), sizeof(wrelay));
+                assert(::poll(&spfd, 1, 40) == 0);  // dropped!
+
+                // Now send from authorized source IP `alt_ip`: must forward cleanly.
+                int auth_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+                assert(auth_udp >= 0);
+                assert(::bind(auth_udp, reinterpret_cast<const sockaddr*>(&cbind),
+                              sizeof(cbind)) == 0);
+                const uint8_t good_b = 0x55;
+                auto good_w = socks_wire::wrap_udp_header("127.0.0.1", sink_port, &good_b, 1);
+                assert(::sendto(auth_udp, good_w->data(), good_w->size(), 0,
+                                reinterpret_cast<const sockaddr*>(&wrelay), sizeof(wrelay)) ==
+                       static_cast<ssize_t>(good_w->size()));
+                assert(::poll(&spfd, 1, 2000) == 1);
+                uint8_t got = 0;
+                assert(::recv(sink, &got, 1, 0) == 1 && got == good_b);
+
+                ::close(auth_udp);
+                ::close(unauth_udp);
+            }
+            ::close(wc);
+        }
+        ::close(sink);
     }
 
     std::printf("socks udp associate end-to-end test ok\n");

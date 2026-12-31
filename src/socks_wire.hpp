@@ -43,6 +43,62 @@ inline void set_socket_nosigpipe(int fd, bool tcp) {
 inline constexpr size_t kMaxEncodedAddressLen = 1 + 1 + 255 + 2;  // 259 bytes
 inline constexpr size_t kMaxUdpHeaderLen = 3 + kMaxEncodedAddressLen;  // 262 bytes
 
+struct NormalizedEndpoint {
+    bool is_v4{false};
+    uint32_t v4{0};    // network byte order
+    in6_addr v6{};
+    uint16_t port{0};  // network byte order
+};
+
+inline bool extract_endpoint(const sockaddr_storage& ss, socklen_t len,
+                             NormalizedEndpoint& out) noexcept {
+    if (ss.ss_family == AF_INET) {
+        if (len < static_cast<socklen_t>(sizeof(sockaddr_in))) return false;
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+        out.is_v4 = true;
+        out.v4 = sin->sin_addr.s_addr;
+        out.port = sin->sin_port;
+        return true;
+    }
+    if (ss.ss_family == AF_INET6) {
+        if (len < static_cast<socklen_t>(sizeof(sockaddr_in6))) return false;
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        out.port = sin6->sin6_port;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            out.is_v4 = true;
+            std::memcpy(&out.v4, &sin6->sin6_addr.s6_addr[12], 4);
+        } else {
+            out.is_v4 = false;
+            out.v6 = sin6->sin6_addr;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline bool same_ip(const sockaddr_storage& a, socklen_t a_len,
+                    const sockaddr_storage& b, socklen_t b_len) noexcept {
+    NormalizedEndpoint ea{}, eb{};
+    if (!extract_endpoint(a, a_len, ea) || !extract_endpoint(b, b_len, eb)) return false;
+    if (ea.is_v4 != eb.is_v4) return false;
+    return ea.is_v4 ? (ea.v4 == eb.v4)
+                    : (std::memcmp(&ea.v6, &eb.v6, sizeof(in6_addr)) == 0);
+}
+
+inline bool same_endpoint(const sockaddr_storage& a, socklen_t a_len,
+                          const sockaddr_storage& b, socklen_t b_len) noexcept {
+    NormalizedEndpoint ea{}, eb{};
+    if (!extract_endpoint(a, a_len, ea) || !extract_endpoint(b, b_len, eb)) return false;
+    if (ea.port != eb.port || ea.is_v4 != eb.is_v4) return false;
+    return ea.is_v4 ? (ea.v4 == eb.v4)
+                    : (std::memcmp(&ea.v6, &eb.v6, sizeof(in6_addr)) == 0);
+}
+
+inline uint16_t endpoint_port(const sockaddr_storage& ss, socklen_t len) noexcept {
+    NormalizedEndpoint ep{};
+    return extract_endpoint(ss, len, ep) ? ep.port : 0;
+}
+
 inline std::string_view strip_brackets_sv(std::string_view host) {
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
         return host.substr(1, host.size() - 2);

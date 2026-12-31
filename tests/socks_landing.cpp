@@ -4,6 +4,7 @@
 // - Multi-landing failover on dead port and wrong credentials via Outbound.
 
 #include "socks.hpp"
+#include "socks_wire.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
@@ -469,6 +470,161 @@ int main() {
             assert(n == std::strlen(msg));
             assert(std::memcmp(buf, msg, n) == 0);
         }
+    }
+
+    // 7. Regression: SocksUdpLandingStream drops spoofed packets from arbitrary
+    //    third-party ports and accepts only datagrams from the negotiated relay endpoint.
+    {
+        int tcp_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int relay_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        int spoof_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(tcp_fd >= 0 && relay_fd >= 0 && spoof_fd >= 0);
+
+        sockaddr_in taddr{};
+        taddr.sin_family = AF_INET;
+        taddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        taddr.sin_port = 0;
+        socklen_t tlen = sizeof(taddr);
+        assert(::bind(tcp_fd, reinterpret_cast<sockaddr*>(&taddr), tlen) == 0);
+        assert(::listen(tcp_fd, 4) == 0);
+        assert(::getsockname(tcp_fd, reinterpret_cast<sockaddr*>(&taddr), &tlen) == 0);
+        const uint16_t mock_tcp_port = ntohs(taddr.sin_port);
+
+        sockaddr_in raddr{};
+        raddr.sin_family = AF_INET;
+        raddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        raddr.sin_port = 0;
+        socklen_t rlen = sizeof(raddr);
+        assert(::bind(relay_fd, reinterpret_cast<sockaddr*>(&raddr), rlen) == 0);
+        assert(::getsockname(relay_fd, reinterpret_cast<sockaddr*>(&raddr), &rlen) == 0);
+        const uint16_t mock_relay_port = ntohs(raddr.sin_port);
+
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        assert(::bind(spoof_fd, reinterpret_cast<sockaddr*>(&saddr), slen) == 0);
+        assert(::getsockname(spoof_fd, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0);
+        assert(ntohs(saddr.sin_port) != mock_relay_port);
+
+        std::thread mock_server([tcp_fd, relay_fd, spoof_fd, mock_relay_port, udp_echo]() {
+            int c = ::accept(tcp_fd, nullptr, nullptr);
+            assert(c >= 0);
+            uint8_t buf[64]{};
+            assert(socks_wire::read_exact(c, buf, 3));
+            const uint8_t mrep[] = {5, 0};
+            assert(socks_wire::write_all(c, mrep, sizeof(mrep)));
+            assert(socks_wire::read_exact(c, buf, 10));
+            const uint8_t rep[] = {5, 0, 0, 1, 127, 0, 0, 1,
+                                   static_cast<uint8_t>(mock_relay_port >> 8),
+                                   static_cast<uint8_t>(mock_relay_port & 0xFF)};
+            assert(socks_wire::write_all(c, rep, sizeof(rep)));
+
+            // Wait for the landing stream's initial outbound UDP packet to learn its port.
+            uint8_t pkt[2048]{};
+            sockaddr_in client_udp{};
+            socklen_t clen = sizeof(client_udp);
+            ssize_t n = ::recvfrom(relay_fd, pkt, sizeof(pkt), 0,
+                                   reinterpret_cast<sockaddr*>(&client_udp), &clen);
+            assert(n > 0);
+
+            // Inject 3 valid-looking SOCKS5 UDP frames from `spoof_fd` (non-relay port)
+            // ahead of the legitimate reply from `relay_fd`.
+            const char* forged = "spoofed-payload";
+            auto forged_pkt = socks_wire::wrap_udp_header(
+                "127.0.0.1", udp_echo, reinterpret_cast<const uint8_t*>(forged),
+                std::strlen(forged));
+            assert(forged_pkt.has_value());
+            for (int i = 0; i < 3; ++i) {
+                assert(::sendto(spoof_fd, forged_pkt->data(), forged_pkt->size(), 0,
+                                reinterpret_cast<const sockaddr*>(&client_udp), clen) ==
+                       static_cast<ssize_t>(forged_pkt->size()));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+            const char* authentic = "authentic-relay-reply";
+            auto auth_pkt = socks_wire::wrap_udp_header(
+                "127.0.0.1", udp_echo, reinterpret_cast<const uint8_t*>(authentic),
+                std::strlen(authentic));
+            assert(auth_pkt.has_value());
+            assert(::sendto(relay_fd, auth_pkt->data(), auth_pkt->size(), 0,
+                            reinterpret_cast<const sockaddr*>(&client_udp), clen) ==
+                   static_cast<ssize_t>(auth_pkt->size()));
+
+            uint8_t dummy = 0;
+            while (::recv(c, &dummy, 1, 0) > 0) {
+            }
+            ::close(c);
+        });
+
+        auto dial = make_socks_landing(
+            SocksLandingConfig{"127.0.0.1", mock_tcp_port, "", "", nullptr});
+        auto stream = dial(Destination{"127.0.0.1", udp_echo, Transport::Udp});
+        assert(stream != nullptr);
+
+        const char* probe = "probe";
+        assert(stream->write(reinterpret_cast<const uint8_t*>(probe), std::strlen(probe)) ==
+               std::strlen(probe));
+        uint8_t rx[128]{};
+        size_t got = stream->read(rx, sizeof(rx));
+        const char* expected = "authentic-relay-reply";
+        assert(got == std::strlen(expected));
+        assert(std::memcmp(rx, expected, got) == 0);
+
+        // Also verify SocksUdpLandingStream::abort() wakes a blocked read() immediately
+        // and rejects subsequent writes.
+        std::atomic<bool> read_exited{false};
+        std::thread blocked_reader([&]() {
+            uint8_t b[64]{};
+            size_t r = stream->read(b, sizeof(b));
+            assert(r == 0);
+            read_exited.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const auto t0 = std::chrono::steady_clock::now();
+        stream->abort();
+        blocked_reader.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        assert(read_exited.load(std::memory_order_acquire));
+        assert(elapsed_ms < 250);
+        bool write_rejected = false;
+        try {
+            (void)stream->write(reinterpret_cast<const uint8_t*>("x"), 1);
+        } catch (const OpenError&) {
+            write_rejected = true;
+        }
+        assert(write_rejected);
+
+        stream.reset();
+        mock_server.join();
+        ::close(spoof_fd);
+        ::close(relay_fd);
+        ::close(tcp_fd);
+    }
+
+    // 8. Regression: SocksTcpLandingStream::abort() wakes a blocked read() cleanly.
+    {
+        auto dial = make_socks_landing(
+            SocksLandingConfig{"127.0.0.1", socks_port, "alice", "s3cr3t", client_dns});
+        auto stream = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+        assert(stream != nullptr);
+        std::thread blocked_reader([&]() {
+            uint8_t b[64]{};
+            assert(stream->read(b, sizeof(b)) == 0);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        stream->abort();
+        blocked_reader.join();
+        bool write_rejected = false;
+        try {
+            (void)stream->write(reinterpret_cast<const uint8_t*>("x"), 1);
+        } catch (const OpenError&) {
+            write_rejected = true;
+        }
+        assert(write_rejected);
     }
 
     std::printf("socks landing and ipv6 end-to-end tests ok\n");

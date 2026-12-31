@@ -119,7 +119,9 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         for (;;) {
+            if (aborted_.load(std::memory_order_acquire)) return 0;
             ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (aborted_.load(std::memory_order_acquire)) return 0;
             if (n < 0 && errno == EINTR) continue;
             auto now = SocksRelayReactor::now_sec();
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
@@ -130,10 +132,11 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
+        if (aborted_.load(std::memory_order_acquire)) return 0;
         size_t done = 0;
         while (done < length) {
             ssize_t n = ::send(fd_, data + done, length - done, send_flags());
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINTR && !aborted_.load(std::memory_order_acquire)) continue;
             if (n <= 0) return done;
             last_active_.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
             done += static_cast<size_t>(n);
@@ -146,6 +149,7 @@ public:
     }
 
     void abort() override {
+        aborted_.store(true, std::memory_order_release);
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
@@ -184,6 +188,7 @@ private:
     std::string local_host_{"0.0.0.0"};
     uint16_t peer_port_;
     std::atomic<bool> reply_started_{false};
+    std::atomic<bool> aborted_{false};
 };
 
 // -------------------- SOCKS5 Landing Client Helpers -------------------------
@@ -344,15 +349,15 @@ public:
     explicit SocksTcpLandingStream(int fd) : fd_(fd) {}
 
     ~SocksTcpLandingStream() override {
-        if (fd_ >= 0) {
-            ::shutdown(fd_, SHUT_RDWR);
-            ::close(fd_);
-        }
+        abort();
+        if (fd_ >= 0) ::close(fd_);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         for (;;) {
+            if (aborted_.load(std::memory_order_acquire)) return 0;
             ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (aborted_.load(std::memory_order_acquire)) return 0;
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw OpenError(OpenError::Kind::Transport);
@@ -362,12 +367,16 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
+        if (aborted_.load(std::memory_order_acquire) ||
+            write_closed_.load(std::memory_order_acquire)) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
         if (length == 0) return 0;
         size_t done = 0;
         while (done < length) {
             ssize_t n = ::send(fd_, data + done, length - done, send_flags());
             if (n < 0) {
-                if (errno == EINTR) continue;
+                if (errno == EINTR && !aborted_.load(std::memory_order_acquire)) continue;
                 throw OpenError(OpenError::Kind::Transport);
             }
             if (n == 0) throw OpenError(OpenError::Kind::Transport);
@@ -377,10 +386,13 @@ public:
     }
 
     void close_write() override {
+        if (write_closed_.exchange(true, std::memory_order_acq_rel)) return;
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
     void abort() override {
+        write_closed_.store(true, std::memory_order_release);
+        if (aborted_.exchange(true, std::memory_order_acq_rel)) return;
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
@@ -390,6 +402,8 @@ public:
 
 private:
     int fd_;
+    std::atomic<bool> write_closed_{false};
+    std::atomic<bool> aborted_{false};
 };
 
 class SocksUdpLandingStream : public InboundStream {
@@ -401,22 +415,26 @@ public:
           relay_addr_(relay_addr),
           relay_len_(relay_len),
           header_len_(format_udp_header(destination.host, destination.port, header_)),
-          last_activity_sec_(now_steady_sec()) {}
+          last_activity_sec_(now_steady_sec()) {
+        (void)stop_.open();
+    }
 
     ~SocksUdpLandingStream() override {
-        closed_.store(true, std::memory_order_release);
-        if (udp_fd_ >= 0) {
-            ::shutdown(udp_fd_, SHUT_RDWR);
-            ::close(udp_fd_);
-        }
-        if (control_fd_ >= 0) {
-            ::shutdown(control_fd_, SHUT_RDWR);
-            ::close(control_fd_);
-        }
+        abort();
+        if (udp_fd_ >= 0) ::close(udp_fd_);
+        if (control_fd_ >= 0) ::close(control_fd_);
     }
 
     void close_write() override {
-        closed_.store(true, std::memory_order_release);
+        write_closed_.store(true, std::memory_order_release);
+    }
+
+    void abort() override {
+        write_closed_.store(true, std::memory_order_release);
+        if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+        stop_.signal();
+        if (udp_fd_ >= 0) ::shutdown(udp_fd_, SHUT_RDWR);
+        if (control_fd_ >= 0) ::shutdown(control_fd_, SHUT_RDWR);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -429,19 +447,29 @@ public:
                 return 0;  // 300s idle UDP timeout
             }
 
-            pollfd pfds[2]{};
+            pollfd pfds[3]{};
+            nfds_t nfds = 2;
             pfds[0].fd = udp_fd_;
             pfds[0].events = POLLIN;
             pfds[1].fd = control_fd_;
             pfds[1].events = POLLIN;
+            if (stop_.fd() >= 0) {
+                pfds[2].fd = stop_.fd();
+                pfds[2].events = POLLIN;
+                nfds = 3;
+            }
 
-            int prc = ::poll(pfds, 2, kPollSliceMs);
+            int prc = ::poll(pfds, nfds, kPollSliceMs);
+            if (closed_.load(std::memory_order_acquire)) return 0;
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 return 0;
             }
             if (prc == 0) {
                 continue;
+            }
+            if (nfds == 3 && pfds[2].revents != 0) {
+                return 0;
             }
             if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
                 uint8_t dummy = 0;
@@ -461,7 +489,11 @@ public:
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (closed_.load(std::memory_order_acquire)) return 0;
                 throw OpenError(OpenError::Kind::Transport);
+            }
+            if (!socks_wire::same_endpoint(from, from_len, relay_addr_, relay_len_)) {
+                continue;
             }
             if (n == 0) continue;
 
@@ -478,7 +510,8 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        if (header_len_ == 0) {
+        if (closed_.load(std::memory_order_acquire) ||
+            write_closed_.load(std::memory_order_acquire) || header_len_ == 0) {
             throw OpenError(OpenError::Kind::Transport);
         }
         if (send_udp_datagram(udp_fd_, header_, header_len_, data, length,
@@ -500,32 +533,67 @@ private:
     int udp_fd_;
     sockaddr_storage relay_addr_;
     socklen_t relay_len_;
+    StopPipe stop_;
     uint8_t header_[kMaxUdpHeaderLen];
     size_t header_len_{0};
     AlignedRawBuf rx_buf_{65535};
+    std::atomic<bool> write_closed_{false};
     std::atomic<bool> closed_{false};
     std::atomic<int64_t> last_activity_sec_{0};
 };
 
 }  // namespace
 
+struct SocksInbound::ClientGuard {
+    SocksInbound* owner;
+    int fd;
+    bool tracked{true};
+    bool close_on_destroy{true};
+
+    ClientGuard(SocksInbound* o, int f) noexcept : owner(o), fd(f) {}
+    ClientGuard(const ClientGuard&) = delete;
+    ClientGuard& operator=(const ClientGuard&) = delete;
+
+    void disarm_close() noexcept { close_on_destroy = false; }
+
+    void untrack() noexcept {
+        if (tracked) {
+            tracked = false;
+            owner->untrack_fd(fd);
+        }
+    }
+
+    ~ClientGuard() {
+        untrack();
+        if (close_on_destroy && fd >= 0) ::close(fd);
+    }
+};
+
+SocksInbound::SocksInbound(std::string tag, Outbound& outbound, Stats& stats)
+    : tag_(std::move(tag)), outbound_(outbound), stats_(stats),
+      require_password_(false), auth_explicit_(false) {}
+
 SocksInbound::SocksInbound(std::string tag, Outbound& outbound, Stats& stats,
                            bool require_password)
     : tag_(std::move(tag)), outbound_(outbound), stats_(stats),
-      require_password_(require_password) {}
+      require_password_(require_password), auth_explicit_(true) {}
 
 SocksInbound::~SocksInbound() {
-    stopping_.store(true);
+    stopping_.store(true, std::memory_order_release);
     stop_.signal();
     if (accept_thread_.joinable()) accept_thread_.join();
-    if (listen_fd_ >= 0) ::close(listen_fd_);
-
-    std::unique_lock<std::mutex> lock(conn_mutex_);
-    for (int fd : active_fds_) {
-        ::shutdown(fd, SHUT_RDWR);
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
     }
-    conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
-    lock.unlock();
+
+    {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        for (int fd : active_fds_) {
+            ::shutdown(fd, SHUT_RDWR);
+        }
+    }
+    workers_.shutdown();
     if (reactor_) reactor_->close_owner_sync(this);
 }
 
@@ -563,7 +631,7 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
     try {
         socks_before_thread_start();
         reactor_ = SocksRelayReactor::acquire();
-        accept_thread_ = std::thread([this]() { serve(); });
+        accept_thread_ = CompactThread([this]() { serve(); });
     } catch (...) {
         ::close(listen_fd_);
         listen_fd_ = -1;
@@ -599,32 +667,41 @@ bool SocksInbound::remove_user(const std::string& email) {
 }
 
 void SocksInbound::serve() {
-    while (!stopping_.load()) {
+    while (!stopping_.load(std::memory_order_acquire)) {
         int fd = accept_client(listen_fd_, stop_);
         if (fd < 0) break;
         tune_tcp_socket(fd);
-        std::lock_guard lock(conn_mutex_);
-        if (stopping_.load()) {
-            ::close(fd);
-            break;
+        std::shared_ptr<ClientGuard> guard;
+        {
+            std::lock_guard lock(conn_mutex_);
+            if (stopping_.load(std::memory_order_acquire)) {
+                ::close(fd);
+                break;
+            }
+            if (active_fds_.size() >= kMaxPendingClients) {
+                ::close(fd);
+                continue;
+            }
+            try {
+                socks_before_thread_start();
+                active_fds_.insert(fd);
+                guard = std::make_shared<ClientGuard>(this, fd);
+            } catch (...) {
+                active_fds_.erase(fd);
+                ::close(fd);
+                continue;
+            }
         }
-        try {
-            active_fds_.insert(fd);
-            socks_before_thread_start();
-            spawn_detached_worker([this, fd]() {
-                handle_connection(fd);
-                // The owner untracked the fd before close. Its number may now
-                // refer to another connection. Notify under the lifetime lock.
-                std::lock_guard done(conn_mutex_);
-                if (--active_workers_ == 0) conn_cv_.notify_all();
-            });
-            // Completion must take conn_mutex_ before decrementing this count.
-            ++active_workers_;
-        } catch (...) {
-            active_fds_.erase(fd);
-            ::close(fd);
-        }
+        workers_.submit([this, guard = std::move(guard)]() {
+            handle_connection(*guard);
+        });
     }
+}
+
+bool SocksInbound::password_required() {
+    if (auth_explicit_) return require_password_;
+    std::lock_guard<std::mutex> lock(users_mutex_);
+    return !by_name_.empty();
 }
 
 bool SocksInbound::authenticate(int fd, std::string& email) {
@@ -639,7 +716,7 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
         offers_password |= methods[i] == 2;
     }
 
-    if (!require_password_ && offers_noauth) {
+    if (!password_required() && offers_noauth) {
         uint8_t method[] = {5, 0};
         if (!write_all(fd, method, sizeof(method))) return false;
         email = "socks";
@@ -681,29 +758,20 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
     return false;
 }
 
-void SocksInbound::handle_connection(int fd) {
+void SocksInbound::handle_connection(ClientGuard& guard) {
+    if (stopping_.load(std::memory_order_acquire)) return;
+    const int fd = guard.fd;
     // Enforce a 15s deadline on SOCKS5 authentication + request header so slow
     // or abandoned connections never pin a worker thread indefinitely.
     set_tcp_socket_timeouts(fd, 15'000, 15'000);
     std::string email;
-    if (!authenticate(fd, email)) {
-        untrack_fd(fd);
-        ::close(fd);
-        return;
-    }
+    if (!authenticate(fd, email)) return;
 
     uint8_t request[4];
-    if (!read_exact(fd, request, 4) || request[0] != 5 || request[2] != 0) {
-        untrack_fd(fd);
-        ::close(fd);
-        return;
-    }
+    if (!read_exact(fd, request, 4) || request[0] != 5 || request[2] != 0) return;
     auto address = read_address(fd, request[3]);
-    if (!address.has_value()) {
-        untrack_fd(fd);
-        ::close(fd);
-        return;
-    }
+    if (!address.has_value()) return;
+
     // Blocking landing reads periodically recheck the bidirectional idle limit.
     set_tcp_socket_timeouts(fd, 30'000, 300'000);
     const auto& [host, port] = *address;
@@ -716,48 +784,74 @@ void SocksInbound::handle_connection(int fd) {
         case 1:  // CONNECT
             if (port == 0) {
                 write_reply(fd, 8, zero_host, 0);
-                untrack_fd(fd);
-                ::close(fd);
                 return;
             }
-            handle_connect(fd, Destination{host, port, Transport::Tcp}, email, local_host);
+            handle_connect(guard, Destination{host, port, Transport::Tcp}, email, local_host);
             return;
         case 3:  // UDP ASSOCIATE
-            handle_associate(fd, email, local_host);
+            handle_associate(guard, host, port, email, local_host);
             return;
         default:
             write_reply(fd, 7, zero_host, 0);
-            untrack_fd(fd);
-            ::close(fd);
             return;
     }
 }
 
-void SocksInbound::handle_connect(int fd, const Destination& destination,
+void SocksInbound::handle_connect(ClientGuard& guard, const Destination& destination,
                                   const std::string& email, const std::string& local_host) {
+    const int fd = guard.fd;
     auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
+    // `SocksTcpStream` now owns closing `fd`; untrack before `stream` expires so
+    // descriptor reuse cannot erase a newer connection from `active_fds_`.
+    guard.disarm_close();
+    struct UntrackBeforeClose {
+        ClientGuard& g;
+        ~UntrackBeforeClose() { g.untrack(); }
+    } untrack_guard{guard};
+
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
 
     std::vector<Rule> no_rules;
     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_, std::nullopt);
-    untrack_fd(fd);
 }
 
-void SocksInbound::handle_associate(int fd, const std::string& email,
+void SocksInbound::handle_associate(ClientGuard& guard, const std::string& client_host,
+                                    uint16_t client_port, const std::string& email,
                                     const std::string& local_host) {
+    const int fd = guard.fd;
     const std::string zero_host =
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
+    sockaddr_storage expected_ip{};
+    socklen_t expected_ip_len = 0;
+    bool has_expected_ip = false;
+    if (!is_unspecified_ip(client_host)) {
+        int expected_family = 0;
+        if (!parse_ip_sockaddr(client_host, client_port, expected_ip, expected_ip_len,
+                               expected_family)) {
+            write_reply(fd, 8, zero_host, 0);
+            return;
+        }
+        has_expected_ip = true;
+    }
+
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
+    guard.disarm_close();
+    if (has_expected_ip) {
+        association.pin_client_ip(expected_ip, expected_ip_len);
+    }
+    if (client_port != 0) {
+        association.pin_client_port(client_port);
+    }
     if (!association.bind_relay(local_host, false)) {
         write_reply(fd, 1, zero_host, 0);
-        untrack_fd(fd);
+        guard.untrack();
         return;  // UdpAssociate destructor closes fd
     }
 
     write_reply(fd, 0, local_host, association.relay_port());
-    untrack_fd(fd);
+    guard.untrack();
     association.attach_to_reactor(this, reactor_);
 }
 
@@ -862,6 +956,21 @@ LandFn make_socks_landing(SocksLandingConfig config) {
                 ::close(control_fd);
                 throw OpenError(OpenError::Kind::Transport);
             }
+        }
+
+        if (relay_family == AF_INET6 &&
+            IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&relay_addr)->sin6_addr)) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&relay_addr);
+            in_addr v4{};
+            std::memcpy(&v4, &sin6->sin6_addr.s6_addr[12], 4);
+            const uint16_t port_be = sin6->sin6_port;
+            std::memset(&relay_addr, 0, sizeof(relay_addr));
+            auto* sin = reinterpret_cast<sockaddr_in*>(&relay_addr);
+            sin->sin_family = AF_INET;
+            sin->sin_addr = v4;
+            sin->sin_port = port_be;
+            relay_len = sizeof(sockaddr_in);
+            relay_family = AF_INET;
         }
 
         int udp_fd = ::socket(relay_family, SOCK_DGRAM, 0);
