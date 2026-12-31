@@ -15,6 +15,8 @@
 #include <deque>
 #include <poll.h>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 namespace kerlico {
 
@@ -549,10 +551,7 @@ UdpAssociate::UdpAssociate(int control_fd, std::string email, Outbound& outbound
 }
 
 UdpAssociate::~UdpAssociate() {
-    if (!state_) {
-        if (control_fd_ >= 0) ::close(control_fd_);
-        return;
-    }
+    if (!state_) return;
     state_->sig->stopping.store(true, std::memory_order_release);
     state_->stop.signal();
     if (receiver_.joinable()) receiver_.join();
@@ -565,27 +564,30 @@ UdpAssociate::~UdpAssociate() {
 bool UdpAssociate::attach_to_reactor(const void* owner,
                                      const std::shared_ptr<SocksRelayReactor>& reactor) {
     if (!state_ || state_->relay_fd < 0 || !reactor) return false;
-    state_->owner = owner;
-    state_->control_fd = control_fd_;
-    state_->shard = &reactor->shard(state_.get());
-    state_->last_control_sec.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
-    std::shared_ptr<State> shared(state_.release());
-    auto relay_flow = std::make_shared<State::RelayFlow>(shared);
-    std::shared_ptr<SocksRelayReactor::Flow> ctrl_flow;
-    if (shared->control_fd >= 0) {
-        if (!SocksRelayReactor::nonblocking(shared->control_fd)) {
-            control_fd_ = -1;
-            return false;
+    try {
+        // Transfer the control socket once. If shard or flow construction fails,
+        // the shared state closes both sockets before another client reuses them.
+        std::shared_ptr<State> shared(std::move(state_));
+        shared->control_fd = std::exchange(control_fd_, -1);
+        shared->owner = owner;
+        shared->shard = &reactor->shard(shared.get());
+        shared->last_control_sec.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
+#ifdef KERLICO_SOCKS_TEST_STARTUP
+        socks_before_relay_flow();
+#endif
+        auto relay_flow = std::make_shared<State::RelayFlow>(shared);
+        std::shared_ptr<SocksRelayReactor::Flow> ctrl_flow;
+        if (shared->control_fd >= 0) {
+            if (!SocksRelayReactor::nonblocking(shared->control_fd)) return false;
+            ctrl_flow = std::make_shared<State::ControlFlow>(shared);
         }
-        ctrl_flow = std::make_shared<State::ControlFlow>(shared);
-    }
-    if (!shared->shard->add_group_sync(owner, shared.get(), shared->relay_fd, relay_flow,
-                                       shared->control_fd, ctrl_flow)) {
-        control_fd_ = -1;
+        return shared->shard->add_group_sync(owner, shared.get(), shared->relay_fd, relay_flow,
+                                              shared->control_fd, ctrl_flow);
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::system_error&) {
         return false;
     }
-    control_fd_ = -1;
-    return true;
 }
 
 int64_t UdpAssociate::last_activity_steady_sec() const noexcept {

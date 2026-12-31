@@ -31,6 +31,7 @@ namespace kerlico {
 // The shutdown test builds its own copy of the worker launch sites.
 #ifdef KERLICO_SOCKS_TEST_STARTUP
 void socks_before_thread_start();
+void socks_before_relay_flow();
 #else
 inline void socks_before_thread_start() noexcept {}
 #endif
@@ -64,6 +65,9 @@ public:
 
 private:
     friend class SocksInbound;
+#ifdef KERLICO_SOCKS_TEST_STARTUP
+    friend struct SocksUdpHandoffTest;
+#endif
     struct State;
     void pin_client_ip(const sockaddr_storage& addr, socklen_t len);
     void pin_client_port(uint16_t host_order_port);

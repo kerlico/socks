@@ -199,7 +199,17 @@ struct SocksInbound::ClientGuard {
     ClientGuard(const ClientGuard&) = delete;
     ClientGuard& operator=(const ClientGuard&) = delete;
 
-    void disarm_close() noexcept { close_on_destroy = false; }
+    // Construct after the new socket owner. Unregister before that owner's
+    // destructor can close the descriptor, including on an early return.
+    struct HandoffGuard {
+        explicit HandoffGuard(ClientGuard& guard) noexcept : client(guard) {
+            client.close_on_destroy = false;
+        }
+        ~HandoffGuard() { client.untrack(); }
+        HandoffGuard(const HandoffGuard&) = delete;
+        HandoffGuard& operator=(const HandoffGuard&) = delete;
+        ClientGuard& client;
+    };
 
     void untrack() noexcept {
         if (tracked) {
@@ -446,13 +456,7 @@ void SocksInbound::handle_connect(ClientGuard& guard, const Destination& destina
                                   const std::string& email, const std::string& local_host) {
     const int fd = guard.fd;
     auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
-    // The stream closes the socket. Remove it from active_fds_ before the last
-    // reference drops so a reused descriptor cannot lose its registration.
-    guard.disarm_close();
-    struct UntrackBeforeClose {
-        ClientGuard& g;
-        ~UntrackBeforeClose() { g.untrack(); }
-    } untrack_guard{guard};
+    ClientGuard::HandoffGuard handoff(guard);
 
     stream->note_bound(local_host, 0);
     Handoff flow{tag_, email, destination, stream};
@@ -482,7 +486,7 @@ void SocksInbound::handle_associate(ClientGuard& guard, const std::string& clien
     }
 
     UdpAssociate association(fd, email, outbound_, stats_, tag_);
-    guard.disarm_close();
+    ClientGuard::HandoffGuard handoff(guard);
     if (has_expected_ip) {
         association.pin_client_ip(expected_ip, expected_ip_len);
     }
@@ -491,11 +495,11 @@ void SocksInbound::handle_associate(ClientGuard& guard, const std::string& clien
     }
     if (!association.bind_relay(local_host, false)) {
         write_reply(fd, 1, zero_host, 0);
-        guard.untrack();
-        return;  // UdpAssociate destructor closes fd
+        return;
     }
 
     write_reply(fd, 0, local_host, association.relay_port());
+    // The reactor may close the control socket before registration returns.
     guard.untrack();
     association.attach_to_reactor(this, reactor_);
 }

@@ -86,16 +86,18 @@ sequenceDiagram
 
 The diagram shows a successful negotiation followed by a `CONNECT` without sniffing. If the SDK needs client bytes for sniffing, it acknowledges `CONNECT` before reading them. `report_connect` sends at most one reply.
 
-The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`,
-submitting accepted clients to a bounded joinable `CompactWorkerPool` (capped at
-64 workers with 1 MiB stacks and 1,024 pending sockets to limit resource
-use during connection floods). Shutdown signals the pipe and joins the accept
-thread before closing the listener, shuts down active client sockets, and shuts
-down and joins the worker pool. Each worker (or cancelled queued slot) untracks
-its socket before close, so descriptor reuse cannot remove a newer connection
-from the active set. A failed acceptor or UDP receiver launch releases its
-listener or relay socket so startup can be retried. If a connection worker slot
-cannot be prepared, the acceptor removes and closes that client. A failed target
+The accept thread waits on the nonblocking listener and the SDK `StopPipe`.
+The `CompactWorkerPool` runs up to 64 workers with 1 MiB stacks. The inbound
+tracks up to 1,024 sockets across queued and running handshakes. Shutdown
+signals the pipe, joins the accept thread and closes the listener. It then
+shuts down the tracked sockets and joins the worker pool.
+
+Workers and cancelled tasks remove each socket from the active set before
+closing it. A UDP association transfers both sockets to shared state before
+allocating reactor flows. If allocation fails, only that state closes the
+sockets. A failed acceptor or UDP receiver launch releases its listener or
+relay socket so startup can be retried. If a connection worker slot cannot
+be prepared, the acceptor removes and closes that client. A failed target
 launch removes the borrowed key before releasing the target. The next datagram
 can retry the same destination.
 
@@ -217,7 +219,7 @@ when the last inbound or standalone association drops its reference.
 |---|---|
 | `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
 | `socks_auth` | Password authentication with wrong credentials refused, correct credentials relay, omitted `auth` with `users` defaulting to `password`, empty `password` rejection without `users`, and dynamic `UserOps` |
-| `socks_shutdown` | Listener shutdown with pending handshakes, bounded worker pool flood teardown, descriptor reuse and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
+| `socks_shutdown` | Listener shutdown with pending handshakes, bounded worker pool flood teardown, control descriptor reuse after a failed reactor handoff and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
 | `socks_udp` | Source IP and `DST.ADDR`/`DST.PORT` pinning checks, truncation, malformed headers, burst ordering, empty datagrams, mixed jumbo bursts, domain wire preservation, alternating targets and byte counts |
 | `socks_landing` | Landing with noauth or password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite, >4 KiB jumbo payload, spoofed non-relay sender port rejection, `abort()` wakeup), multi-landing failover, FakeDNS routing through a UDP landing |
 
