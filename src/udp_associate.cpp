@@ -39,54 +39,6 @@ void set_buffer(int fd, int option, int bytes) {
     }
 }
 
-bool extract_ip_addr(const sockaddr_storage& ss, bool& is_v4, uint32_t& v4, in6_addr& v6) {
-    if (ss.ss_family == AF_INET) {
-        is_v4 = true;
-        v4 = reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr.s_addr;
-        return true;
-    }
-    if (ss.ss_family == AF_INET6) {
-        const auto& a6 = reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_addr;
-        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
-            is_v4 = true;
-            std::memcpy(&v4, &a6.s6_addr[12], 4);
-            return true;
-        }
-        is_v4 = false;
-        v6 = a6;
-        return true;
-    }
-    return false;
-}
-
-bool same_ip(const sockaddr_storage& a, const sockaddr_storage& b) {
-    bool a_v4 = false, b_v4 = false;
-    uint32_t a4 = 0, b4 = 0;
-    in6_addr a6{}, b6{};
-    if (!extract_ip_addr(a, a_v4, a4, a6) || !extract_ip_addr(b, b_v4, b4, b6)) {
-        return false;
-    }
-    if (a_v4 != b_v4) return false;
-    if (a_v4) return a4 == b4;
-    return std::memcmp(&a6, &b6, sizeof(in6_addr)) == 0;
-}
-
-bool same_sockaddr(const sockaddr_storage& a, const sockaddr_storage& b) {
-    if (a.ss_family != b.ss_family) return false;
-    if (a.ss_family == AF_INET) {
-        const auto* a4 = reinterpret_cast<const sockaddr_in*>(&a);
-        const auto* b4 = reinterpret_cast<const sockaddr_in*>(&b);
-        return a4->sin_port == b4->sin_port && a4->sin_addr.s_addr == b4->sin_addr.s_addr;
-    }
-    if (a.ss_family == AF_INET6) {
-        const auto* a6 = reinterpret_cast<const sockaddr_in6*>(&a);
-        const auto* b6 = reinterpret_cast<const sockaddr_in6*>(&b);
-        return a6->sin6_port == b6->sin6_port &&
-               std::memcmp(&a6->sin6_addr, &b6->sin6_addr, sizeof(in6_addr)) == 0;
-    }
-    return false;
-}
-
 // Shared lifetime token decouples UdpTargetStream from UdpAssociate::State so
 // late shard tasks or landing threads never dereference a destroyed State.
 struct AssocSignal {
@@ -283,7 +235,12 @@ struct UdpAssociate::State {
     std::shared_ptr<AssocSignal> sig{std::make_shared<AssocSignal>()};
     std::atomic<int64_t> last_control_sec{SocksRelayReactor::now_sec()};
     sockaddr_storage control_peer{};
+    socklen_t control_peer_len{0};
     bool has_control_peer{false};
+    sockaddr_storage expected_client_ip{};
+    socklen_t expected_client_ip_len{0};
+    bool has_expected_client_ip{false};
+    uint16_t pinned_client_port_be{0};
     sockaddr_storage client{};
     socklen_t client_len{0};
     FlatHashMap<std::string_view, std::shared_ptr<UdpTargetStream>> targets;
@@ -325,13 +282,27 @@ struct UdpAssociate::State {
     }
     void process(const uint8_t* buffer, size_t n, const sockaddr_storage& from,
                  socklen_t from_length, int64_t now) {
-        if (client_len ? !same_sockaddr(client, from)
-                       : has_control_peer && !same_ip(control_peer, from)) return;
+        if (client_len > 0) {
+            if (!socks_wire::same_endpoint(client, client_len, from, from_length)) return;
+        } else {
+            if (has_control_peer &&
+                !socks_wire::same_ip(control_peer, control_peer_len, from, from_length)) {
+                return;
+            }
+            if (has_expected_client_ip &&
+                !socks_wire::same_ip(expected_client_ip, expected_client_ip_len, from,
+                                     from_length)) {
+                return;
+            }
+            const uint16_t from_port = socks_wire::endpoint_port(from, from_length);
+            if (from_port == 0) return;
+            if (pinned_client_port_be != 0 && from_port != pinned_client_port_be) return;
+        }
         auto offset = socks_wire::udp_payload_offset(buffer, n);
         if (!offset || !(buffer[*offset - 2] | buffer[*offset - 1])) return;
-        if (!client_len) {
+        if (client_len == 0) {
             client = from;
-            client_len = from_length;
+            client_len = std::min<socklen_t>(from_length, sizeof(sockaddr_storage));
         }
         last_activity_sec_store(now);
         std::string_view key(reinterpret_cast<const char*>(buffer + 3), *offset - 3);
@@ -677,6 +648,18 @@ bool UdpAssociate::start(const std::string& bind_host) {
     return bind_relay(bind_host, true);
 }
 
+void UdpAssociate::pin_client_ip(const sockaddr_storage& addr, socklen_t len) {
+    if (!state_) return;
+    state_->expected_client_ip = addr;
+    state_->expected_client_ip_len = len;
+    state_->has_expected_client_ip = true;
+}
+
+void UdpAssociate::pin_client_port(uint16_t host_order_port) {
+    if (!state_) return;
+    state_->pinned_client_port_be = htons(host_order_port);
+}
+
 bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
     if (state_->relay_fd >= 0) return false;
     if (control_fd_ >= 0) {
@@ -686,6 +669,7 @@ bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
             return false;
         }
         state_->control_peer = peer;
+        state_->control_peer_len = peer_len;
         state_->has_control_peer = true;
     }
 

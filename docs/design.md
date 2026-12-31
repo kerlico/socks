@@ -83,18 +83,23 @@ sequenceDiagram
     end
 ```
 
-The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`.
-Shutdown signals the pipe and joins the accept thread before closing the listener.
-It shuts down active client sockets and waits for all connection workers. Each
-worker untracks its socket before close, so descriptor reuse cannot remove a newer
-connection from the active set. A failed acceptor or UDP receiver launch releases
-its listener or relay socket so startup can be retried. If a connection worker
-cannot start, the acceptor removes and closes that client without incrementing
-the worker count. A failed target launch removes the borrowed key before releasing
-the target. The next datagram can retry the same destination.
+The accept thread waits on a nonblocking listener and a shared SDK `StopPipe`,
+submitting accepted clients to a bounded joinable `CompactWorkerPool` (capped at
+64 1 MiB-stack workers and 1,024 pending sockets so connection floods cannot
+exhaust threads or descriptors). Shutdown signals the pipe and joins the accept
+thread before closing the listener, shuts down active client sockets, and shuts
+down and joins the worker pool. Each worker (or cancelled queued slot) untracks
+its socket before close, so descriptor reuse cannot remove a newer connection
+from the active set. A failed acceptor or UDP receiver launch releases its
+listener or relay socket so startup can be retried. If a connection worker slot
+cannot be prepared, the acceptor removes and closes that client. A failed target
+launch removes the borrowed key before releasing the target. The next datagram
+can retry the same destination.
 
 The request handler looks up the local endpoint once. CONNECT reuses that
-address for the reply and UDP ASSOCIATE binds the relay to it.
+address for the reply and UDP ASSOCIATE binds the relay to it while pinning the
+expected client IP to the TCP control peer (and any non-zero `DST.ADDR` /
+`DST.PORT` requested in `UDP ASSOCIATE`, per RFC 1928 §7).
 
 UDP state per association:
 
@@ -122,9 +127,12 @@ Inbound UDP ASSOCIATE attaches both its bound `relay_fd` and TCP `control_fd` to
 the pinned `SocksRelayReactor` shard via `add_group_sync()`, so control EOF, idle
 timeout, and inbound shutdown retire the entire association group together.
 Standalone `UdpAssociate::start()` retains its own receiver thread.
-`SocksUdpLandingStream` pre-encodes its wire header once at construction and
-receives into a demand-paged 65,535-byte `AlignedRawBuf` using
-`udp_payload_offset()` without per-datagram `inet_ntop` or string allocations.
+`SocksUdpLandingStream` pre-encodes its wire header once at construction,
+receives into a demand-paged 65,535-byte `AlignedRawBuf` via `::recvfrom`,
+verifies that the datagram sender `(IP, port)` matches `relay_addr_` (normalizing
+IPv4-mapped IPv6), parses payloads with `udp_payload_offset()` without
+per-datagram `inet_ntop` or string allocations, and wakes blocked `read()` calls
+immediately on `abort()`.
 
 ```mermaid
 flowchart LR
@@ -178,7 +186,7 @@ Inbound `settings` (`src/module.cpp`):
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `auth` | string | `"noauth"` | `noauth` or `password` |
+| `auth` | string | `"password"` when `users` is non-empty, else `"noauth"` | `noauth` or `password`; `"password"` requires `users` (may be `"users": []` for dynamic `Users/Add`) |
 
 Per-user fields (password nodes): `email`, `user` (alias `username`), `pass` (alias `password`).
 
@@ -191,7 +199,9 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Password auth failures get the RFC 1929 failure reply and the connection closes; no timing or error text distinguishes unknown user from wrong password.
+- Password auth failures get the RFC 1929 failure reply and the connection closes; no timing or error text distinguishes unknown user from wrong password. Omitting `settings.auth` when `users` are configured defaults to `password` rather than `noauth`.
+- `UDP ASSOCIATE` requires client datagrams to arrive from the authenticated TCP control connection's peer IP (and any non-zero `DST.ADDR`/`DST.PORT` specified in `UDP ASSOCIATE`), and `SocksUdpLandingStream` drops datagrams not originating from the negotiated relay `(IP, port)`.
+- Client handshakes run on a bounded joinable `CompactWorkerPool` with a 15 s header timeout, preventing unbounded thread creation under connection floods.
 - Landing credentials (`user`, `pass`) never appear in logs, the API or error messages.
 - The inbound only authenticates and hands off; it never dials.
 
@@ -200,10 +210,10 @@ Landing `settings`:
 | Test | Covers |
 |---|---|
 | `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
-| `socks_auth` | password auth: wrong credentials refused, correct credentials relay |
-| `socks_shutdown` | Listener shutdown with pending handshakes, descriptor reuse and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
-| `socks_udp` | Source checks, truncation, malformed headers, burst ordering, empty datagrams, mixed jumbo bursts, domain wire preservation, alternating targets and byte counts |
-| `socks_landing` | landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite, >4 KiB jumbo payload), multi-landing failover, FakeDNS routing through a UDP landing |
+| `socks_auth` | Password auth: wrong credentials refused, correct credentials relay, omitted `auth` with `users` defaulting to `password`, empty `password` rejection without `users`, and dynamic `UserOps` |
+| `socks_shutdown` | Listener shutdown with pending handshakes, bounded worker pool flood teardown, descriptor reuse and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
+| `socks_udp` | Source IP and `DST.ADDR`/`DST.PORT` pinning checks, truncation, malformed headers, burst ordering, empty datagrams, mixed jumbo bursts, domain wire preservation, alternating targets and byte counts |
+| `socks_landing` | Landing dialer: noauth + password, domain ATYP=0x03 preservation, DNS of the proxy host, UDP ASSOCIATE (IPv4 / IPv6 / 0.0.0.0 rewrite, >4 KiB jumbo payload, spoofed non-relay sender port rejection, `abort()` wakeup), multi-landing failover, FakeDNS routing through a UDP landing |
 
 ## 10. Performance
 

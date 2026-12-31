@@ -5,12 +5,12 @@
 /// The inbound node authenticates and hands each flow to the outbound module.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -65,6 +65,8 @@ public:
 private:
     friend class SocksInbound;
     struct State;
+    void pin_client_ip(const sockaddr_storage& addr, socklen_t len);
+    void pin_client_port(uint16_t host_order_port);
     bool bind_relay(const std::string& host, bool threaded);
     bool start_receiver(int fd, bool threaded);
     bool attach_to_reactor(const void* owner, const std::shared_ptr<SocksRelayReactor>& reactor);
@@ -81,8 +83,8 @@ private:
 
 class SocksInbound {
 public:
-    SocksInbound(std::string tag, Outbound& outbound, Stats& stats,
-                 bool require_password = false);
+    SocksInbound(std::string tag, Outbound& outbound, Stats& stats);
+    SocksInbound(std::string tag, Outbound& outbound, Stats& stats, bool require_password);
     ~SocksInbound();
 
     bool listen(const std::string& address, uint16_t port);
@@ -91,27 +93,34 @@ public:
     bool remove_user(const std::string& email);
 
 private:
+    struct ClientGuard;
+    static constexpr size_t kMaxClientWorkers = 64;
+    static constexpr size_t kMaxPendingClients = 1024;
+
     void serve();
-    void handle_connection(int fd);
+    void handle_connection(ClientGuard& guard);
     bool authenticate(int fd, std::string& email);
-    void handle_connect(int fd, const Destination& destination, const std::string& email,
-                        const std::string& local_host);
-    void handle_associate(int fd, const std::string& email, const std::string& local_host);
+    bool password_required();
+    void handle_connect(ClientGuard& guard, const Destination& destination,
+                        const std::string& email, const std::string& local_host);
+    void handle_associate(ClientGuard& guard, const std::string& client_host,
+                          uint16_t client_port, const std::string& email,
+                          const std::string& local_host);
     void untrack_fd(int fd);
 
     std::string tag_;
     Outbound& outbound_;
     Stats& stats_;
-    bool require_password_;
+    bool require_password_{false};
+    bool auth_explicit_{false};
     StopPipe stop_;
     std::shared_ptr<SocksRelayReactor> reactor_;
     int listen_fd_{-1};
-    std::thread accept_thread_;
+    CompactThread accept_thread_;
     std::atomic<bool> stopping_{false};
     std::mutex conn_mutex_;
-    std::condition_variable conn_cv_;
     std::set<int> active_fds_;
-    size_t active_workers_{0};
+    CompactWorkerPool workers_{kMaxClientWorkers};
     std::mutex users_mutex_;
     std::map<std::string, SocksAccount> by_name_;  // user -> account
 };
