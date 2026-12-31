@@ -1,4 +1,5 @@
 #include "socks.hpp"
+#include "socks_reactor.hpp"
 #include "socks_wire.hpp"
 
 #include <arpa/inet.h>
@@ -16,6 +17,38 @@ void kerlico::socks_before_thread_start() {
         throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
     }
 }
+
+namespace kerlico {
+
+static std::atomic<bool> fail_relay_flow{false};
+
+void socks_before_relay_flow() {
+    if (fail_relay_flow.exchange(false)) throw std::bad_alloc();
+}
+
+struct SocksUdpHandoffTest {
+    static void run(Outbound& outbound, Stats& stats) {
+        auto reactor = SocksRelayReactor::acquire();
+        int pair[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        {
+            UdpAssociate relay(pair[0], "handoff", outbound, stats, "node");
+            assert(relay.bind_relay("127.0.0.1", false));
+            fail_relay_flow = true;
+            assert(!relay.attach_to_reactor(&relay, reactor));
+            assert(!fail_relay_flow);
+            assert(::fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+            // The failed handoff released both sockets. A new owner can
+            // immediately reuse the control descriptor before relay dies.
+            assert(::dup2(pair[1], pair[0]) == pair[0]);
+        }
+        assert(::fcntl(pair[0], F_GETFD) >= 0);
+        ::close(pair[0]);
+        ::close(pair[1]);
+    }
+};
+
+}  // namespace kerlico
 
 namespace {
 int fd_count() {
@@ -181,6 +214,8 @@ int main() {
     Stats stats;
     Outbound outbound;
     const int before = fd_count();
+    SocksUdpHandoffTest::run(outbound, stats);
+    assert(fd_count() == before);
     for (int round = 0; round < 10; ++round) {
         failed_starts(outbound, stats);
         std::vector<int> pending;
