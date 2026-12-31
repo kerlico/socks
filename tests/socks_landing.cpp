@@ -224,7 +224,7 @@ uint16_t start_zero_bind_udp_socks_mock() {
             uint8_t mrep[] = {5, 0};
             (void)::send(c, mrep, 2, 0);
             (void)::recv(c, buf, 10, 0);
-            // Reply with 0.0.0.0:udp_port!
+            // A wildcard reply requires the proxy address from the TCP peer.
             uint8_t rep[] = {5, 0, 0, 1, 0, 0, 0, 0,
                              static_cast<uint8_t>(udp_port >> 8),
                              static_cast<uint8_t>(udp_port & 0xFF)};
@@ -299,8 +299,7 @@ int main() {
     const uint16_t socks_port = upstream_socks.bound_port();
     assert(socks_port != 0);
 
-    // Local DNS for resolving the landing server domain "socks-proxy.local" -> 127.0.0.1
-    // (note: local DNS does NOT know "echo.socks.test", proving ATYP=0x03 preservation!).
+    // Only the proxy can resolve echo.socks.test, so a successful dial requires ATYP=0x03.
     DnsConfig client_dns_cfg;
     client_dns_cfg.hosts["socks-proxy.local"] = {"127.0.0.1"};
     auto client_dns = std::make_shared<DnsResolver>(client_dns_cfg);
