@@ -102,7 +102,7 @@ launch removes the borrowed key before releasing the target. The next datagram
 can retry the same destination.
 
 The request handler looks up the local endpoint once. CONNECT reuses that
-address for the reply and UDP ASSOCIATE binds the relay to it while pinning the
+address and port for the reply and UDP ASSOCIATE binds the relay to that address while pinning the
 expected client IP to the TCP control peer (and any non-zero `DST.ADDR` /
 `DST.PORT` requested in `UDP ASSOCIATE`, per RFC 1928 §7).
 
@@ -217,7 +217,7 @@ when the last inbound or standalone association drops its reference.
 
 | Test | Covers |
 |---|---|
-| `socks_connect` | Noauth CONNECT, TCP half-close, malformed domains and sniffing |
+| `socks_connect` | Noauth CONNECT (including bound reply `BND.PORT`), TCP half-close, malformed domains and sniffing |
 | `socks_auth` | Password authentication with wrong credentials refused, correct credentials relay, omitted `auth` with `users` defaulting to `password`, empty `password` rejection without `users`, and dynamic `UserOps` |
 | `socks_shutdown` | Listener shutdown with pending handshakes, bounded worker pool flood teardown, control descriptor reuse after a failed reactor handoff and active UDP associations, with descriptor counts after each round. Injected thread startup failures and retries at all four launch sites |
 | `socks_udp` | Source IP and `DST.ADDR`/`DST.PORT` pinning checks, truncation, malformed headers, burst ordering, empty datagrams, mixed jumbo bursts, domain wire preservation, alternating targets and byte counts |

@@ -469,7 +469,6 @@ void SocksInbound::handle_connection(ClientGuard& guard) {
     uint8_t request[4];
     if (!read_exact(fd, request, 4) || request[0] != 5 || request[2] != 0) return;
     const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
     const std::string zero_host =
         (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
     if (request[3] != 0x01 && request[3] != 0x03 && request[3] != 0x04) {
@@ -489,7 +488,8 @@ void SocksInbound::handle_connection(ClientGuard& guard) {
                 write_reply(fd, 8, zero_host, 0);
                 return;
             }
-            handle_connect(guard, Destination{host, port, Transport::Tcp}, email, local_host);
+            handle_connect(guard, Destination{host, port, Transport::Tcp}, email,
+                           local_host, local_port);
             return;
         case 3:  // UDP ASSOCIATE
             handle_associate(guard, host, port, email, local_host);
@@ -501,12 +501,13 @@ void SocksInbound::handle_connection(ClientGuard& guard) {
 }
 
 void SocksInbound::handle_connect(ClientGuard& guard, const Destination& destination,
-                                  const std::string& email, const std::string& local_host) {
+                                  const std::string& email, const std::string& local_host,
+                                  uint16_t local_port) {
     const int fd = guard.fd;
     auto stream = std::make_shared<SocksTcpStream>(fd, this, *reactor_);
     ClientGuard::HandoffGuard handoff(guard);
 
-    stream->note_bound(local_host, 0);
+    stream->note_bound(local_host, local_port);
     Handoff flow{tag_, email, destination, stream};
 
     std::vector<Rule> no_rules;
