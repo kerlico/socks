@@ -24,7 +24,8 @@ struct SocksTrafficCounters {
     void add_down(size_t n) const { credit(handles.downlink, n); }
 private:
     static void credit(const std::shared_ptr<std::atomic<uint64_t>> (&handles)[3], size_t n) {
-        for (const auto& h : handles) h->fetch_add(n, std::memory_order_relaxed);
+        for (const auto& h : handles)
+            if (h) h->fetch_add(n, std::memory_order_relaxed);
     }
 };
 
@@ -66,10 +67,14 @@ public:
             poll_ = ::epoll_create1(EPOLL_CLOEXEC);
 #else
             poll_ = ::kqueue();
+            if (poll_ >= 0) (void)::fcntl(poll_, F_SETFD, FD_CLOEXEC);
 #endif
             try {
-                if (poll_ < 0 || ::pipe(wake_) || !nonblocking(wake_[0]) ||
-                    !nonblocking(wake_[1]) || !watch(wake_[0], 0, 0, SocksTcpPair::Read)) {
+                if (poll_ < 0 || ::pipe(wake_) ||
+                    ::fcntl(wake_[0], F_SETFD, FD_CLOEXEC) < 0 ||
+                    ::fcntl(wake_[1], F_SETFD, FD_CLOEXEC) < 0 ||
+                    !nonblocking(wake_[0]) || !nonblocking(wake_[1]) ||
+                    !watch(wake_[0], 0, 0, SocksTcpPair::Read)) {
                     throw std::system_error(errno, std::generic_category());
                 }
                 thread_ = CompactThread([this] { run(); });
@@ -107,20 +112,35 @@ public:
             post([&] {
                 const uint64_t rid = next_++;
                 const uint64_t cid = next_++;
-                if (watch(relay_fd, rid << 1, 0, SocksTcpPair::Read)) {
-                    entries_.try_emplace(
-                        rid, Entry{owner, group, relay_fd, relay_flow, {}, {SocksTcpPair::Read, 0}});
-                    if (control_fd < 0 || watch(control_fd, cid << 1, 0, SocksTcpPair::Read)) {
-                        if (control_fd >= 0) {
-                            entries_.try_emplace(
-                                cid, Entry{owner, group, control_fd, control_flow, {},
-                                           {SocksTcpPair::Read, 0}});
+                bool relay_watched = false;
+                try {
+                    if (watch(relay_fd, rid << 1, 0, SocksTcpPair::Read)) {
+                        relay_watched = true;
+                        entries_.try_emplace(
+                            rid, Entry{owner, group, relay_fd, relay_flow, {},
+                                       {SocksTcpPair::Read, 0}});
+                        if (control_fd < 0 || watch(control_fd, cid << 1, 0, SocksTcpPair::Read)) {
+                            if (control_fd >= 0) {
+                                entries_.try_emplace(
+                                    cid, Entry{owner, group, control_fd, control_flow, {},
+                                               {SocksTcpPair::Read, 0}});
+                            }
+                            ok = true;
+                        } else {
+                            watch(relay_fd, rid << 1, SocksTcpPair::Read, 0);
+                            entries_.erase(rid);
                         }
-                        ok = true;
-                    } else {
+                    }
+                } catch (...) {
+                    if (relay_watched) {
                         watch(relay_fd, rid << 1, SocksTcpPair::Read, 0);
                         entries_.erase(rid);
                     }
+                    if (control_fd >= 0) {
+                        watch(control_fd, cid << 1, SocksTcpPair::Read, 0);
+                        entries_.erase(cid);
+                    }
+                    ok = false;
                 }
                 std::lock_guard lock(done_mu);
                 done = true;
@@ -130,8 +150,8 @@ public:
             done_cv.wait(lock, [&] { return done; });
             return ok;
         }
-        void add_tcp(const void* owner, std::shared_ptr<SocksTcpPair> pair) {
-            post([this, owner, pair = std::move(pair)] {
+        void add_tcp(const void* owner, const std::shared_ptr<SocksTcpPair>& pair) {
+            post([this, owner, pair] {
                 const uint64_t id = next_++;
                 if (!tcp_) tcp_ = std::make_unique<SocksTcpResources>();
                 if (!pair->start(now_sec(), *tcp_)) return;
@@ -295,7 +315,7 @@ public:
                     auto token = events[i].data.u64;
                     auto flags = events[i].events;
                     int mask = (flags & EPOLLIN ? SocksTcpPair::Read : 0) |
-                               (flags & EPOLLOUT ? SocksTcpPair::Write : 0) |
+                               (flags & (EPOLLOUT | EPOLLERR | EPOLLHUP) ? SocksTcpPair::Write : 0) |
                                (flags & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) ? SocksTcpPair::Closed : 0);
                     int64_t available = -1;
 #else

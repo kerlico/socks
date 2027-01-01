@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
+#include <openssl/crypto.h>
 #include <poll.h>
 
 namespace kerlico {
@@ -44,7 +45,7 @@ std::pair<std::string, uint16_t> local_socket_endpoint(int fd) {
     return {"127.0.0.1", 0};
 }
 
-void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port) {
+bool write_reply(int fd, uint8_t status, const std::string& host, uint16_t port) {
     uint8_t reply[3 + kMaxEncodedAddressLen];
     reply[0] = 5;
     reply[1] = status;
@@ -52,10 +53,9 @@ void write_reply(int fd, uint8_t status, const std::string& host, uint16_t port)
     size_t addr_len = encode_address_to(host, port, reply + 3);
     if (addr_len == 0) {
         uint8_t fallback[] = {5, status, 0, 1, 0, 0, 0, 0, 0, 0};
-        write_all(fd, fallback, sizeof(fallback));
-        return;
+        return write_all(fd, fallback, sizeof(fallback));
     }
-    write_all(fd, reply, 3 + addr_len);
+    return write_all(fd, reply, 3 + addr_len);
 }
 
 // Outbound may acknowledge CONNECT before sniffing. Only the first
@@ -115,15 +115,23 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         for (;;) {
+            if (owner_->is_stopping()) throw OpenError(OpenError::Kind::Transport);
             if (aborted_.load(std::memory_order_acquire)) return 0;
             ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            if (owner_->is_stopping()) throw OpenError(OpenError::Kind::Transport);
             if (aborted_.load(std::memory_order_acquire)) return 0;
-            if (n < 0 && errno == EINTR) continue;
-            auto now = SocksRelayReactor::now_sec();
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-                now - last_active_.load(std::memory_order_relaxed) < 300) continue;
-            if (n > 0) last_active_.store(now, std::memory_order_relaxed);
-            return n <= 0 ? 0 : static_cast<size_t>(n);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                auto now = SocksRelayReactor::now_sec();
+                if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+                    now - last_active_.load(std::memory_order_relaxed) < 300) {
+                    continue;
+                }
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            if (n == 0) return 0;
+            last_active_.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
+            return static_cast<size_t>(n);
         }
     }
 
@@ -154,6 +162,7 @@ public:
 
     bool try_adopt_native_tcp_fd(int target, const TrafficCounters& counters, int timeout,
                                  const uint8_t* first, size_t length) override {
+        if (aborted_.load(std::memory_order_acquire) || owner_->is_stopping()) return false;
         SocksRelayReactor::Shard* shard;
         try {
             shard = &reactor_.shard(owner_);
@@ -162,12 +171,22 @@ public:
         }
         int flags = ::fcntl(fd_, F_GETFL);
         if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) != 0) return false;
-        if (!SocksRelayReactor::nonblocking(target)) {
+        int target_flags = ::fcntl(target, F_GETFL);
+        if (target_flags < 0 || ::fcntl(target, F_SETFL, target_flags | O_NONBLOCK) != 0) {
             ::fcntl(fd_, F_SETFL, flags);
             return false;
         }
-        shard->add_tcp(owner_, std::make_shared<SocksTcpPair>(fd_, target, shared_from_this(),
-                                                               counters, timeout, first, length));
+        std::shared_ptr<SocksTcpPair> pair;
+        try {
+            pair = std::make_shared<SocksTcpPair>(fd_, target, shared_from_this(),
+                                                  counters, timeout, first, length);
+            shard->add_tcp(owner_, pair);
+        } catch (...) {
+            if (pair) (void)pair->release_target();
+            ::fcntl(target, F_SETFL, target_flags);
+            ::fcntl(fd_, F_SETFL, flags);
+            return false;
+        }
         return true;
     }
 
@@ -270,6 +289,7 @@ bool SocksInbound::listen(const std::string& address, uint16_t port) {
 
     int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) return false;
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     int yes = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     if (family == AF_INET6) {
@@ -304,6 +324,10 @@ uint16_t SocksInbound::bound_port() const {
 }
 
 void SocksInbound::add_user(const SocksAccount& account) {
+    if (account.user.empty() || account.user.size() > 255 ||
+        account.pass.empty() || account.pass.size() > 255) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(users_mutex_);
     by_name_[account.user] = account;
 }
@@ -367,18 +391,19 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
     if (!read_exact(fd, methods, header[1])) return false;
 
     bool offers_noauth = false, offers_password = false;
-    for (uint8_t i = 0; i < header[1]; ++i) {
+    for (size_t i = 0; i < header[1]; ++i) {
         offers_noauth |= methods[i] == 0;
         offers_password |= methods[i] == 2;
     }
 
-    if (!password_required() && offers_noauth) {
+    const bool need_password = password_required();
+    if (!need_password && offers_noauth) {
         uint8_t method[] = {5, 0};
         if (!write_all(fd, method, sizeof(method))) return false;
         email = "socks";
         return true;
     }
-    if (offers_password) {
+    if (need_password && offers_password) {
         uint8_t method[] = {5, 2};
         if (!write_all(fd, method, sizeof(method))) return false;
         uint8_t version = 0;
@@ -392,20 +417,39 @@ bool SocksInbound::authenticate(int fd, std::string& email) {
         }
         uint8_t pass_length = 0;
         if (!read_exact(fd, &pass_length, 1)) return false;
-        std::string pass(pass_length, '\0');
-        if (pass_length > 0 &&
-            !read_exact(fd, reinterpret_cast<uint8_t*>(pass.data()), pass_length)) {
+        uint8_t pass_padded[255]{};
+        if (pass_length > 0 && !read_exact(fd, pass_padded, pass_length)) {
+            OPENSSL_cleanse(pass_padded, sizeof(pass_padded));
             return false;
         }
 
-        std::lock_guard<std::mutex> lock(users_mutex_);
-        auto it = by_name_.find(user);
-        if (it == by_name_.end() || it->second.pass != pass) {
+        uint8_t expected_padded[255]{};
+        size_t expected_len = 0;
+        bool user_found = false;
+        std::string matched_email;
+        if (user_length > 0) {
+            std::lock_guard<std::mutex> lock(users_mutex_);
+            auto it = by_name_.find(user);
+            if (it != by_name_.end() && !it->second.pass.empty() &&
+                it->second.pass.size() <= sizeof(expected_padded)) {
+                user_found = true;
+                expected_len = it->second.pass.size();
+                std::memcpy(expected_padded, it->second.pass.data(), expected_len);
+                matched_email = it->second.email;
+            }
+        }
+        const int diff = CRYPTO_memcmp(expected_padded, pass_padded, sizeof(expected_padded));
+        const size_t len_diff = expected_len ^ static_cast<size_t>(pass_length);
+        const bool valid_lengths = (user_length != 0) & (pass_length != 0);
+        const bool ok = valid_lengths & user_found & (len_diff == 0) & (diff == 0);
+        OPENSSL_cleanse(expected_padded, sizeof(expected_padded));
+        OPENSSL_cleanse(pass_padded, sizeof(pass_padded));
+        if (!ok) {
             uint8_t failure[] = {1, 1};
             write_all(fd, failure, sizeof(failure));
             return false;
         }
-        email = it->second.email;
+        email = std::move(matched_email);
         uint8_t success[] = {1, 0};
         return write_all(fd, success, sizeof(success));
     }
@@ -424,16 +468,20 @@ void SocksInbound::handle_connection(ClientGuard& guard) {
 
     uint8_t request[4];
     if (!read_exact(fd, request, 4) || request[0] != 5 || request[2] != 0) return;
+    const auto [local_host, local_port] = local_socket_endpoint(fd);
+    (void)local_port;
+    const std::string zero_host =
+        (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
+    if (request[3] != 0x01 && request[3] != 0x03 && request[3] != 0x04) {
+        write_reply(fd, 8, zero_host, 0);
+        return;
+    }
     auto address = read_address(fd, request[3]);
     if (!address.has_value()) return;
 
     // Blocking landing reads periodically recheck the bidirectional idle limit.
     set_tcp_socket_timeouts(fd, 30'000, 300'000);
     const auto& [host, port] = *address;
-    const auto [local_host, local_port] = local_socket_endpoint(fd);
-    (void)local_port;
-    const std::string zero_host =
-        (local_host.find(':') != std::string::npos) ? "::" : "0.0.0.0";
 
     switch (request[1]) {
         case 1:  // CONNECT
@@ -498,7 +546,9 @@ void SocksInbound::handle_associate(ClientGuard& guard, const std::string& clien
         return;
     }
 
-    write_reply(fd, 0, local_host, association.relay_port());
+    if (!write_reply(fd, 0, local_host, association.relay_port())) {
+        return;
+    }
     // The reactor may close the control socket before registration returns.
     guard.untrack();
     association.attach_to_reactor(this, reactor_);

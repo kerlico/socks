@@ -1,7 +1,7 @@
 #pragma once
 
-// Adapted from kerlico/vless src/sockmap.hpp. A relay shard owns the maps
-// and program so the final inbound shutdown releases all BPF descriptors.
+// Dependency-free Linux eBPF SOCKHASH passthrough for raw TCP pairs. Each relay
+// shard owns its maps and verdict program so inbound shutdown releases all BPF descriptors.
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -130,6 +130,14 @@ public:
 
     ~SocksSockmap() noexcept {
 #if KERLICO_SOCKS_HAS_SOCKMAP
+        if (available_ && prog_fd_ >= 0 && map_fd_ >= 0) {
+            union bpf_attr attr;
+            std::memset(&attr, 0, sizeof(attr));
+            attr.target_fd = static_cast<uint32_t>(map_fd_);
+            attr.attach_bpf_fd = static_cast<uint32_t>(prog_fd_);
+            attr.attach_type = BPF_SK_SKB_STREAM_VERDICT;
+            (void)sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
+        }
         if (prog_fd_ >= 0) {
             ::close(prog_fd_);
             prog_fd_ = -1;

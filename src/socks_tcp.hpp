@@ -9,6 +9,9 @@
 #include <unistd.h>
 #ifdef __linux__
 #include "socks_sockmap.hpp"
+#ifndef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#endif
 #endif
 
 namespace kerlico {
@@ -48,8 +51,9 @@ public:
 #ifdef __linux__
         detach();
 #endif
-        ::close(fd_[1]);
+        if (fd_[1] >= 0) ::close(fd_[1]);
     }
+    int release_target() noexcept { return std::exchange(fd_[1], -1); }
     int fd(int side) const { return fd_[side]; }
     int interest(int side) const {
 #ifdef __linux__
@@ -118,7 +122,7 @@ private:
     void credit(int side, size_t n, int64_t now) {
         if (!n) return;
         for (const auto& c : side ? counters_.downlink : counters_.uplink)
-            c->fetch_add(n, std::memory_order_relaxed);
+            if (c) c->fetch_add(n, std::memory_order_relaxed);
         last_ = now;
     }
     bool finish(int side) {
@@ -220,21 +224,31 @@ private:
             }
             if (n < 0) return false;
             if (!n) return finish(side);
+            struct PipeDrainGuard {
+                SocksTcpResources& res;
+                ssize_t& pending;
+                ~PipeDrainGuard() {
+                    if (pending > 0) res.reset_pipe();
+                }
+            } drain_guard{r, n};
             while (n > 0) {
                 ssize_t w = ::splice(r.pipe[0], nullptr, fd_[side ^ 1], nullptr, n, flags);
                 if (w < 0 && errno == EINTR) continue;
-                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                              errno == EINVAL || errno == ENOSYS)) {
+                    const bool disable_splice = (errno == EINVAL || errno == ENOSYS);
+                    if (disable_splice) can_splice_ = false;
                     scratch.ensure_capacity(n);
                     while (n > 0) {
                         auto got = ::read(r.pipe[0], scratch.data(), n);
                         if (got < 0 && errno == EINTR) continue;
-                        if (got <= 0) { r.reset_pipe(); return false; }
+                        if (got <= 0) return false;
                         tx_[side].append(scratch.data(), got);
                         n -= got;
                     }
-                    return true;
+                    return disable_splice ? flush(side, now) : true;
                 }
-                if (w <= 0) { r.reset_pipe(); return false; }
+                if (w <= 0) return false;
                 credit(side, w, now);
                 n -= w;
             }

@@ -73,22 +73,30 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock lock(mutex_);
-        while (!closed() && pending_.empty()) {
-            auto left = last_active_.load() + kUdpTargetIdleTimeout - SocksRelayReactor::now_sec();
-            if (left <= 0) {
-                native_fd_.store(kClosed);
-                return 0;
+        for (;;) {
+            while (!closed() && !sig_->stopping.load(std::memory_order_acquire) &&
+                   pending_.empty()) {
+                auto left = last_active_.load(std::memory_order_relaxed) +
+                            kUdpTargetIdleTimeout - SocksRelayReactor::now_sec();
+                if (left <= 0) {
+                    native_fd_.store(kClosed, std::memory_order_release);
+                    return 0;
+                }
+                ready_.wait_for(lock, std::chrono::seconds(left));
             }
-            ready_.wait_for(lock, std::chrono::seconds(left));
+            if (closed() || sig_->stopping.load(std::memory_order_acquire)) return 0;
+            auto pkt = std::move(pending_.front());
+            pending_.pop_front();
+            queued_bytes_ -= pkt.size();
+            if (pkt.empty() && capacity > 0) {
+                // Zero denotes EOF on InboundStream::read(); skip empty datagrams on landings.
+                continue;
+            }
+            lock.unlock();
+            size_t n = std::min(capacity, pkt.size());
+            if (n) std::memcpy(buffer, pkt.data(), n);
+            return n;
         }
-        if (closed()) return 0;
-        auto pkt = std::move(pending_.front());
-        pending_.pop_front();
-        queued_bytes_ -= pkt.size();
-        lock.unlock();
-        size_t n = std::min(capacity, pkt.size());
-        if (n) std::memcpy(buffer, pkt.data(), n);
-        return n;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
@@ -142,7 +150,13 @@ public:
         queued_bytes_ = 0;
         // Shutdown takes this same lock before posting the owner barrier.
         native_fd_.store(fd, std::memory_order_release);
-        shard_.add(owner_, fd, shared_from_this(), group_);
+        try {
+            shard_.add(owner_, fd, shared_from_this(), group_);
+        } catch (...) {
+            ::close(owned_fd_);
+            owned_fd_ = -1;
+            native_fd_.store(kClosed, std::memory_order_release);
+        }
         return true;
     }
 
@@ -497,9 +511,10 @@ void UdpAssociate::receive_loop() {
         if (fds[2].revents) {
             uint8_t discard[128];
             auto n = ::recv(control_fd_, discard, sizeof(discard), MSG_DONTWAIT);
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-            if (n <= 0) break;
-            last_control = now;
+            if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
+                break;
+            }
+            if (n > 0) last_control = now;
         }
         if (now != last_check) {
             s.reap();
@@ -567,8 +582,8 @@ bool UdpAssociate::attach_to_reactor(const void* owner,
     try {
         // Transfer the control socket once. If shard or flow construction fails,
         // the shared state closes both sockets before another client reuses them.
+        state_->control_fd = std::exchange(control_fd_, -1);
         std::shared_ptr<State> shared(std::move(state_));
-        shared->control_fd = std::exchange(control_fd_, -1);
         shared->owner = owner;
         shared->shard = &reactor->shard(shared.get());
         shared->last_control_sec.store(SocksRelayReactor::now_sec(), std::memory_order_relaxed);
@@ -584,8 +599,10 @@ bool UdpAssociate::attach_to_reactor(const void* owner,
         return shared->shard->add_group_sync(owner, shared.get(), shared->relay_fd, relay_flow,
                                               shared->control_fd, ctrl_flow);
     } catch (const std::bad_alloc&) {
+        state_.reset();
         return false;
     } catch (const std::system_error&) {
+        state_.reset();
         return false;
     }
 }
@@ -676,10 +693,12 @@ bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
     }
 
     std::string clean = strip_brackets(bind_host);
+    if (clean.empty() || clean.find('\0') != std::string::npos) return false;
     in_addr v4{};
     if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
         int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
         if (fd < 0) return false;
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
         set_socket_nosigpipe(fd, /*tcp=*/false);
         sockaddr_in bind_addr{};
         bind_addr.sin_family = AF_INET;
@@ -696,6 +715,7 @@ bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
     if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
         int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
         if (fd < 0) return false;
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
         set_socket_nosigpipe(fd, /*tcp=*/false);
         int yes = 1;
         if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
@@ -706,6 +726,17 @@ bool UdpAssociate::bind_relay(const std::string& bind_host, bool threaded) {
         bind_addr.sin6_family = AF_INET6;
         bind_addr.sin6_addr = v6;
         bind_addr.sin6_port = 0;
+        if (IN6_IS_ADDR_LINKLOCAL(&v6) && control_fd_ >= 0) {
+            sockaddr_storage local_ss{};
+            socklen_t local_len = sizeof(local_ss);
+            if (::getsockname(control_fd_, reinterpret_cast<sockaddr*>(&local_ss), &local_len) == 0 &&
+                local_ss.ss_family == AF_INET6) {
+                const auto* lsin6 = reinterpret_cast<const sockaddr_in6*>(&local_ss);
+                if (std::memcmp(&lsin6->sin6_addr, &v6, sizeof(v6)) == 0) {
+                    bind_addr.sin6_scope_id = lsin6->sin6_scope_id;
+                }
+            }
+        }
         if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0) {
             ::close(fd);
             return false;

@@ -93,6 +93,7 @@ public:
 
     bool listen(const std::string& address, uint16_t port);
     uint16_t bound_port() const;
+    bool is_stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
     void add_user(const SocksAccount& account);
     bool remove_user(const std::string& email);
 

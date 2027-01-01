@@ -114,6 +114,7 @@ inline std::string strip_brackets(const std::string& host) {
 inline bool parse_ip_sockaddr(const std::string& raw_ip, uint16_t port, sockaddr_storage& ss,
                               socklen_t& ss_len, int& family) {
     std::string ip = strip_brackets(raw_ip);
+    if (ip.empty() || ip.find('\0') != std::string::npos) return false;
     std::memset(&ss, 0, sizeof(ss));
     in_addr v4{};
     if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
@@ -141,12 +142,18 @@ inline bool parse_ip_sockaddr(const std::string& raw_ip, uint16_t port, sockaddr
 inline bool is_unspecified_ip(const std::string& raw_host) {
     std::string host = strip_brackets(raw_host);
     if (host.empty()) return true;
+    if (host.find('\0') != std::string::npos) return false;
     in_addr v4{};
     if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
         return v4.s_addr == htonl(INADDR_ANY);
     }
     in6_addr v6{};
     if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            uint32_t mapped_v4 = 0;
+            std::memcpy(&mapped_v4, &v6.s6_addr[12], 4);
+            return mapped_v4 == htonl(INADDR_ANY);
+        }
         return IN6_IS_ADDR_UNSPECIFIED(&v6);
     }
     return false;
