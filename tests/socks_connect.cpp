@@ -92,12 +92,16 @@ struct SocksClient {
         return reply[0] == 5 && reply[1] == 0;
     }
 
+    uint16_t last_bnd_port{0};
+
     bool connect_target(uint16_t port) {
         uint8_t request[] = {5, 1, 0, 1, 127, 0, 0, 1,
                              uint8_t(port >> 8), uint8_t(port)};
         if (::send(fd, request, sizeof(request), 0) != 10) return false;
         uint8_t reply[10];
         if (::recv(fd, reply, 10, 0) != 10) return false;
+        if (reply[0] != 5 || reply[2] != 0 || reply[3] != 1) return false;
+        last_bnd_port = static_cast<uint16_t>((uint16_t(reply[8]) << 8) | reply[9]);
         return reply[1] == 0;
     }
 
@@ -127,6 +131,7 @@ int main() {
     SocksClient client(socks_port);
     assert(client.greet_noauth());
     assert(client.connect_target(echo_port));
+    assert(client.last_bnd_port == socks_port);
 
     const char* payload = "ping over socks";
     assert(client.send(payload, std::strlen(payload)));

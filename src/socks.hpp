@@ -107,7 +107,8 @@ private:
     bool authenticate(int fd, std::string& email);
     bool password_required();
     void handle_connect(ClientGuard& guard, const Destination& destination,
-                        const std::string& email, const std::string& local_host);
+                        const std::string& email, const std::string& local_host,
+                        uint16_t local_port);
     void handle_associate(ClientGuard& guard, const std::string& client_host,
                           uint16_t client_port, const std::string& email,
                           const std::string& local_host);
